@@ -1,5 +1,5 @@
 // Phase 3: replay the Linux SOF IPC3 sequence for PCM 6 "DMIC" (pipeline 10) and capture 1 s
-// of 4-channel 48 kHz S32_LE audio from the internal mic array into an OSData snapshot.
+// of 2-channel 48 kHz S32_LE audio from the internal mic array into an OSData snapshot.
 // Host side mirrors Linux hda_dsp_stream_hw_params() + hda_dsp_pcm_trigger(); all polled.
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
@@ -15,8 +15,8 @@ constexpr uint32_t SD_CTL_INT_MASK = 0x1C, SD_TAG_MASK = 0xFu << 20;
 constexpr uint32_t VS_DPIB_BASE = 0x1084, VS_DPIB_STRIDE = 0x20;
 constexpr uint32_t SPB_SPBFCCTL = 0x04;
 constexpr uint32_t RING_BYTES = 0x10000, PERIOD_BYTES = 0x4000, PAGES = RING_BYTES / 4096;
-constexpr uint16_t FMT_48K_32BIT_4CH = 0x0043;       // BASE 48k, BITS=100 (32), CHAN=3
-constexpr uint32_t FRAME_BYTES = 16;                  // 4 ch x 4 bytes
+constexpr uint16_t FMT_48K_32BIT_2CH = 0x0041;       // BASE 48k, BITS=100 (32), CHAN=1 (2 ch)
+constexpr uint32_t FRAME_BYTES = TGLDmic::kFrameBytes; // 2 ch x 4 bytes
 constexpr uint32_t SNAPSHOT_BYTES = 48000 * FRAME_BYTES; // 1 s
 constexpr uint32_t CAPTURE_SECONDS = 8, ENV_STEP_BYTES = 4800 * FRAME_BYTES; // envelope: 100 ms steps
 }
@@ -69,8 +69,12 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
             buf[kPcmParamPhy] = (uint32_t)ptBuf.iova;
             buf[kPcmParamPages] = PAGES;
             buf[kPcmParamSize] = RING_BYTES;
-            buf[kPcmParamTagCh] = (4u << 16) | capStreamTag;
+            buf[kPcmParamTagCh] = (TGLDmic::kChannels << 16) | capStreamTag;
             buf[kPcmParamPeriod] = PERIOD_BYTES;
+        }
+        if (m.patch == kPatchDmicGain) {
+            buf[kDmicGainCh0] = dmicGainRaw;
+            buf[kDmicGainCh1] = dmicGainRaw;
         }
         if (!ipcSend(buf, m.words, reply, 5)) {
             char what[48]; snprintf(what, sizeof(what), "%s[%u] %s", phase, i, m.name);
@@ -106,7 +110,7 @@ bool TGLDmic::prepareCaptureStream(uint32_t idx, uint32_t tag) {
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, (r32(sd) & ~SD_TAG_MASK) | (tag << HDA::SD_CTL_TAG_SHIFT));
     w32(sd + HDA::SD_CBL, RING_BYTES);
-    w16(sd + HDA::SD_FMT, FMT_48K_32BIT_4CH);
+    w16(sd + HDA::SD_FMT, FMT_48K_32BIT_2CH);
     w16(sd + HDA::SD_LVI, RING_BYTES / PERIOD_BYTES - 1);
     w32(sd + HDA::SD_BDPL, (uint32_t)capBdl.iova);
     w32(sd + HDA::SD_BDPU, (uint32_t)(capBdl.iova >> 32));
@@ -336,7 +340,7 @@ bool TGLDmic::captureTest() {
                 uint32_t take = min(chunk, SNAPSHOT_BYTES - blockLen);
                 const int32_t *smp = reinterpret_cast<const int32_t *>(ringBuf.virt + readPos);
                 for (uint32_t f = 0; f < take / FRAME_BYTES; f++) {
-                    int64_t x = smp[f * 4]; uint64_t a = (uint64_t)(x < 0 ? -x : x);
+                    int64_t x = smp[f * TGLDmic::kChannels]; uint64_t a = (uint64_t)(x < 0 ? -x : x);
                     blockEnergy += a >> 8; envAcc += a;
                     if (++envFrames == ENV_STEP_BYTES / FRAME_BYTES) {
                         if (envCount < kEnvMax) env[envCount++] = (uint32_t)(envAcc / envFrames);
@@ -365,20 +369,20 @@ bool TGLDmic::captureTest() {
                 env[i+5], env[i+6], env[i+7], env[i+8], env[i+9]);
         if (blocks < 1) { capFail("DMA position did not advance", r32(dpib)); break; }
 
-        // per-channel peak and mean |x| over the snapshot (S32_LE, 4 ch interleaved)
+        // per-channel peak and mean |x| over the snapshot (S32_LE, 2 ch interleaved)
         auto s = static_cast<const int32_t *>(capSnap->getBytesNoCopy());
         uint32_t frames = capSnap->getLength() / FRAME_BYTES;
         uint64_t sum[4] {};
         for (uint32_t f = 0; f < frames; f++)
-            for (uint32_t c = 0; c < 4; c++) {
-                int64_t x = s[f * 4 + c]; uint32_t a = (uint32_t)(x < 0 ? -x : x);
+            for (uint32_t c = 0; c < TGLDmic::kChannels; c++) {
+                int64_t x = s[f * TGLDmic::kChannels + c]; uint32_t a = (uint32_t)(x < 0 ? -x : x);
                 if (a > chPeak[c]) chPeak[c] = a;
                 sum[c] += a;
             }
-        for (uint32_t c = 0; c < 4; c++) chMeanAbs[c] = frames ? (uint32_t)(sum[c] / frames) : 0;
-        LOG("cap: peak |x| ch0 %u ch1 %u ch2 %u ch3 %u (full scale 2147483647)", chPeak[0], chPeak[1], chPeak[2], chPeak[3]);
-        LOG("cap: mean |x| ch0 %u ch1 %u ch2 %u ch3 %u", chMeanAbs[0], chMeanAbs[1], chMeanAbs[2], chMeanAbs[3]);
-        bool signal = chMeanAbs[0] || chMeanAbs[1] || chMeanAbs[2] || chMeanAbs[3];
+        for (uint32_t c = 0; c < TGLDmic::kChannels; c++) chMeanAbs[c] = frames ? (uint32_t)(sum[c] / frames) : 0;
+        LOG("cap: peak |x| ch0 %u ch1 %u (full scale 2147483647)", chPeak[0], chPeak[1]);
+        LOG("cap: mean |x| ch0 %u ch1 %u", chMeanAbs[0], chMeanAbs[1]);
+        bool signal = chMeanAbs[0] || chMeanAbs[1];
         snprintf(captureResult, sizeof(captureResult), signal ? "OK %u frames, signal present" : "DMA OK but all-zero samples",
                  frames);
         captureState = signal ? 1 : 2;
@@ -389,4 +393,32 @@ bool TGLDmic::captureTest() {
     if (!serviceMode) releaseCaptureBuffers();
     LOG("cap: done: %s", captureResult);
     return ok;
+}
+
+// ---------------- Dmic0 volume (hardware gain) ----------------
+IOReturn TGLDmic::setDmicGain(uint32_t raw) {
+    if (!gate) return kIOReturnNotReady;
+    return gate->runAction(gatedSetGain, (void *)(uintptr_t)raw);
+}
+
+// Re-sends the COMP_SET_VALUE message for the Dmic0 volume widget with both channel values replaced.
+// Q8.16 linear: 0x10000 = 0 dB, 0x8000 = -6 dB, 0x20000 = +6 dB. While the pipeline is not running the
+// value is only stored; replay() applies it to the setup sequence.
+IOReturn TGLDmic::gatedSetGain(OSObject *o, void *arg0, void *, void *, void *) {
+    auto self = OSDynamicCast(TGLDmic, o);
+    if (!self) return kIOReturnBadArgument;
+    uint32_t raw = (uint32_t)(uintptr_t)arg0;
+    self->dmicGainRaw = raw;
+    if (!self->streaming || !self->setupDone) {
+        self->LOG("gain: 0x%08x stored, applies when the pipeline starts", raw);
+        return kIOReturnSuccess;
+    }
+    uint32_t buf[64];
+    memcpy(buf, ipc_setup_9, sizeof ipc_setup_9);
+    buf[kDmicGainCh0] = raw;
+    buf[kDmicGainCh1] = raw;
+    uint32_t reply[5] {};
+    bool ok = self->ipcSend(buf, COUNT(ipc_setup_9), reply, 5);
+    self->LOG("gain: 0x%08x %s (comp %u)", raw, ok ? "ok" : "rejected", reply[3]);
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
 }

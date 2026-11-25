@@ -26,5 +26,6 @@ private:
     static IOReturn sStart(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sStop(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sGetPosition(OSObject *target, void *ref, IOExternalMethodArguments *args);
+    static IOReturn sSetGain(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static const IOExternalMethodDispatch sMethods[];
 };

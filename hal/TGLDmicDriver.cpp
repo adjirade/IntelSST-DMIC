@@ -1,7 +1,7 @@
 // TGLDmic.driver - Core Audio AudioServerPlugIn exposing the Tiger Lake DSP internal DMIC.
 //
-// Data path: TGLDmic.kext runs the SOF DSP pipeline; the DSP DMAs S32_LE 4ch 48 kHz frames into a
-// 64 KB ring (4096 frames). This plug-in maps that ring read-only through TGLDmicUserClient, polls
+// Data path: TGLDmic.kext runs the SOF DSP pipeline; the DSP DMAs S32_LE 2ch 48 kHz frames into a
+// 64 KB ring (8192 frames). This plug-in maps that ring read-only through TGLDmicUserClient, polls
 // the DMA write position, derives zero time stamps from it (so Core Audio follows the DSP clock) and
 // converts frames to stereo Float32 (ch0 = left, ch1 = right) with a software input gain.
 //
@@ -35,7 +35,9 @@ enum {
 static const AudioObjectPropertyElement kElementMain = 0;   // kAudioObjectPropertyElementMain (macOS 12 SDK name)
 static const Float64 kSampleRate = 48000.0;
 static const UInt32 kChannels = 2;                       // exposed to Core Audio
-static const UInt32 kRingFrames = 0x10000 / 16;          // 4096 frames in the kernel ring
+static const UInt32 kRingChannels = 2;                   // interleaved channels in the kernel ring
+static const UInt32 kRingFrameBytes = 4 * kRingChannels; // S32_LE
+static const UInt32 kRingFrames = 0x10000 / kRingFrameBytes; // 8192 frames in the kernel ring
 static const UInt32 kZeroTimeStampPeriod = kRingFrames;
 static const UInt32 kSafetyOffset = 256;
 static const UInt32 kLatency = 48;                       // ~1 ms DSP period
@@ -53,11 +55,12 @@ static UInt32 gRefCount = 0;
 static UInt64 gIORunning = 0;
 static std::atomic<Float32> gVolumeDB { kVolumeDefaultDB };
 static std::atomic<Float32> gGain { 15.85f };            // 10^(24/20)
+static std::atomic<int> gKernelGain { 0 };               // 1: the DSP (Dmic0 widget) applies the volume
 static int gChannelMode = 0;                             // 0: ch0/1, 1: ch2/3, 2: 4ch blend
 
 // kernel connection
 static io_connect_t gConn = IO_OBJECT_NULL;
-static const int32_t *gRing = nullptr;                    // S32_LE x 4ch interleaved
+static const int32_t *gRing = nullptr;                    // S32_LE x kRingChannels interleaved
 static mach_vm_size_t gRingSize = 0;
 
 // time base (IO thread only)
@@ -138,13 +141,14 @@ static bool openKernel() {
     if (kr != KERN_SUCCESS) { LOG("TGLDmic: IOServiceOpen failed 0x%x", kr); gConn = IO_OBJECT_NULL; return false; }
     uint64_t info[6] = {}; uint32_t n = 6;
     kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodGetInfo, nullptr, 0, info, &n);
-    if (kr != KERN_SUCCESS || info[0] != kTGLDmicInterfaceVersion || info[4] != kRingFrames * 16) {
+    if (kr != KERN_SUCCESS || info[0] != kTGLDmicInterfaceVersion || info[4] != kRingFrames * kRingFrameBytes ||
+        info[3] != kRingChannels || info[5] != kRingFrameBytes) {
         LOG("TGLDmic: interface mismatch kr=0x%x ver=%llu ring=%llu", kr, info[0], info[4]);
         IOServiceClose(gConn); gConn = IO_OBJECT_NULL; return false;
     }
     mach_vm_address_t addr = 0; mach_vm_size_t size = 0;
     kr = IOConnectMapMemory64(gConn, kTGLDmicRingMemoryType, mach_task_self(), &addr, &size, kIOMapAnywhere);
-    if (kr != KERN_SUCCESS || size < kRingFrames * 16) {
+    if (kr != KERN_SUCCESS || size < kRingFrames * kRingFrameBytes) {
         LOG("TGLDmic: map ring failed 0x%x size %llu", kr, size);
         IOServiceClose(gConn); gConn = IO_OBJECT_NULL; return false;
     }
@@ -166,7 +170,7 @@ __attribute__((unused)) static void closeKernel() {
 static bool updatePosition() {
     uint64_t out[3] = {}; uint32_t n = 3;
     if (IOConnectCallScalarMethod(gConn, kTGLDmicMethodGetPosition, nullptr, 0, out, &n) != KERN_SUCCESS) return false;
-    UInt32 pos = (UInt32)(out[0] / 16) % kRingFrames;
+    UInt32 pos = (UInt32)(out[0] / kRingFrameBytes) % kRingFrames;
     UInt64 host = out[1];
     if (out[2] != gGeneration || gLastHost == 0) {
         gGeneration = out[2]; gTotalFrames = pos; gLastPosFrames = pos; gLastHost = host;
@@ -568,6 +572,24 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
     return r;
 }
 
+// Input volume goes to the DSP: the Dmic0 volume widget takes the gain as Q8.16 linear (0x10000 = 0 dB).
+// If the kext cannot take it (no connection, older kext), fall back to multiplying in the IO proc.
+static void applyKernelGain() {
+    Float32 db = gVolumeDB.load();
+    UInt32 raw = (UInt32)(dbToGain(db) * 65536.0 + 0.5);
+    if (raw < 0x100) raw = 0x100;
+    if (raw > 0x800000) raw = 0x800000;
+    kern_return_t kr = KERN_FAILURE;
+    if (gConn != IO_OBJECT_NULL) {
+        uint64_t in = raw;
+        kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodSetGain, &in, 1, nullptr, nullptr);
+    }
+    gKernelGain.store(kr == KERN_SUCCESS ? 1 : 0);
+    gGain.store(kr == KERN_SUCCESS ? 1.0f : dbToGain(db));
+    LOG("TGLDmic: volume %.1f dB -> dsp gain %u, kernel %d (0 = digital fallback)", db, raw,
+        (int)(kr == KERN_SUCCESS));
+}
+
 static OSStatus SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID obj, pid_t pid,
                                 const AudioObjectPropertyAddress *a, UInt32, const void *, UInt32 inDataSize, const void *inData) {
     if (inDriver != gDriverRef || !a || !inData) return kAudioHardwareIllegalOperationError;
@@ -580,7 +602,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObject
         if (db < kVolumeMinDB) db = kVolumeMinDB;
         if (db > kVolumeMaxDB) db = kVolumeMaxDB;
         if (db != gVolumeDB.load()) {
-            gVolumeDB.store(db); gGain.store(dbToGain(db));
+            gVolumeDB.store(db); applyKernelGain();
             AudioObjectPropertyAddress changed[2] = {
                 { kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kElementMain },
                 { kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kElementMain } };
@@ -621,12 +643,14 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
             }
             CFRelease(pref);
         }
+        if (kRingChannels < 4) gChannelMode = 0;   // 2-channel array: only the direct pair exists
         if (!openKernel()) r = kAudioHardwareNotRunningError;
         else {
             kern_return_t kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodStart, nullptr, 0, nullptr, nullptr);
             if (kr != KERN_SUCCESS) { LOG("TGLDmic: kernel start failed 0x%x", kr); r = kAudioHardwareNotRunningError; }
             else {
                 gLastHost = 0; gGeneration = 0;
+                applyKernelGain();
                 if (!updatePosition()) { LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError; }
             }
         }
@@ -695,12 +719,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
     UInt64 t = st > 0 ? (UInt64)st : 0;
     const Float32 g = gGain.load() / 2147483648.0f;
     for (UInt32 i = 0; i < frames; i++) {
-        const int32_t *f = ring + ((t + i) % kRingFrames) * 4;
+        const int32_t *f = ring + ((t + i) % kRingFrames) * kRingChannels;
         Float32 l = 0.f, r = 0.f;
-        if (gChannelMode == 1) {
+        if (kRingChannels >= 4 && gChannelMode == 1) {
             l = (Float32)f[2] * g;
             r = (Float32)f[3] * g;
-        } else if (gChannelMode == 2) {
+        } else if (kRingChannels >= 4 && gChannelMode == 2) {
             l = ((Float32)f[0] + (Float32)f[2]) * 0.5f * g;
             r = ((Float32)f[1] + (Float32)f[3]) * 0.5f * g;
         } else {

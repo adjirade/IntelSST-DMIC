@@ -10,6 +10,7 @@ enum {
     kTGLDmicMethodStart       = 1,   // out: none. Boots the DSP if needed and starts the DMIC pipeline
     kTGLDmicMethodStop        = 2,   // out: none
     kTGLDmicMethodGetPosition = 3,   // out: DMA write position in ring (bytes), mach_absolute_time, generation
+    kTGLDmicMethodSetGain     = 4,   // in: DMIC0 IN volume, Q8.16 linear (0x10000 = 0 dB); 0 while idle
     kTGLDmicMethodCount
 };
 
@@ -20,5 +21,5 @@ enum {
 };
 
 #define kTGLDmicInterfaceVersion 1
-#define kTGLDmicVersionString    "0.5.0"   // kept in sync with Info.plist by tools/set-version.sh
-// Ring format: S32_LE, 4 interleaved channels, 48 kHz. ch0/ch1 = mic pair A, ch2 == ch3 = mic B.
+#define kTGLDmicVersionString    "0.7.0"   // kept in sync with Info.plist by tools/set-version.sh
+// Ring format: S32_LE, 2 interleaved channels (kChannels/kFrameBytes from TGLDmic::GetInfo), 48 kHz.

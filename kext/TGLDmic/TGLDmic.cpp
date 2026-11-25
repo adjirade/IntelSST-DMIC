@@ -83,6 +83,7 @@ const char *TGLDmic::platformName() const {
     switch (platformFamily) {
         case kPlatformCometLake: return "Comet Lake / Cannon Lake (cAVS 1.8)";
         case kPlatformTigerLake: return "Tiger Lake (cAVS 2.5)";
+        case kPlatformRaptorLake: return "Raptor Lake (cAVS 2.5)";
         default: return "Unknown";
     }
 }
@@ -115,6 +116,13 @@ IOService *TGLDmic::probe(IOService *provider, SInt32 *score) {
         case 0xA0C8: // Tiger Lake-LP (11th-gen Core, UP3/UP4)
         case 0x43C8: // Tiger Lake-H
             platformFamily = kPlatformTigerLake;
+            break;
+
+        // Raptor Lake family (cAVS 2.5, same DSP/IPC as Tiger Lake, sof-rpl.ri = sof-adl.ri)
+        case 0x51C8: // Raptor Lake-P / Alder Lake-P
+        case 0x51CA: // Raptor Lake-P cAVS (MSI Katana 15 B13VFK, i7-13620H)
+        case 0x7AD0: // Raptor Lake-S / HX
+            platformFamily = kPlatformRaptorLake;
             break;
 
         // Spoofed IDs (e.g. OpenCore spoof for AppleALC)

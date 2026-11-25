@@ -21,13 +21,15 @@ public:
         kPlatformUnknown   = 0,
         kPlatformTigerLake  = 1, // Intel Tiger Lake LP/H (cAVS 2.5)
         kPlatformCometLake  = 2, // Intel Comet Lake / Cannon Lake / Coffee Lake (cAVS 1.8)
+        kPlatformRaptorLake = 3, // Intel Raptor Lake-P/H (cAVS 2.5, sof-rpl.ri)
     };
 
     // ---- Phase 4 service API (called by TGLDmicUserClient; all serialized on the work loop) ----
-    static constexpr uint32_t kRingBytes = 0x10000, kFrameBytes = 16, kRate = 48000, kChannels = 4;
+    static constexpr uint32_t kRingBytes = 0x10000, kFrameBytes = 8, kRate = 48000, kChannels = 2;
     IOReturn clientStart();                       // refcounted: first start boots DSP if needed + starts pipeline
     IOReturn clientStop();
     IOReturn readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *generation);
+    IOReturn setDmicGain(uint32_t raw);           // Dmic0 volume, Q8.16 linear (0x10000 = 0 dB)
     IOMemoryDescriptor *ringMemory();             // retained; nullptr if not allocated
     uint32_t stateBits();                         // bit0 dsp up, bit1 streaming, bit2 service mode
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -116,7 +118,7 @@ private:
     uint32_t captureState {0};        // 0 idle, 1 ok, 2 failed
     char captureResult[96] {};
     DmaBuffer ringBuf, ptBuf, capBdl;
-    OSData *capSnap {nullptr};         // 1 s of raw S32_LE 4ch 48 kHz audio, published as "CaptureSnapshot"
+    OSData *capSnap {nullptr};         // 1 s of raw S32_LE 2ch 48 kHz audio, published as "CaptureSnapshot"
     uint32_t chPeak[4] {}, chMeanAbs[4] {};
     uint64_t capBytes {0};
     static constexpr uint32_t kEnvMax = 100;
@@ -143,6 +145,8 @@ private:
     bool gatingOff {false};
     uint32_t startCount {0};
     uint64_t generation {0};
+    uint32_t dmicGainRaw {0xe428};    // the -1 dB default seen in the Linux trace
+    static IOReturn gatedSetGain(OSObject *o, void *, void *, void *, void *);
     IOCommandGate *gate {nullptr};
     static IOReturn gatedStart(OSObject *o, void *, void *, void *, void *);
     static IOReturn gatedStop(OSObject *o, void *, void *, void *, void *);
