@@ -24,7 +24,8 @@ TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to ma
 - Stereo 48 kHz, input gain 0–18 dB via the macOS input volume slider, applied in the DSP (Dmic0 volume)
   with a soft-knee limiter on top so a loud voice compresses instead of clipping
 - Watchdog: if the firmware or the DMA dies mid-session the pipeline is rebuilt instead of staying silent
-  until the next reboot
+  until the next reboot. A failed restart backs off (2, 4, 8 s … capped at a minute) and gives up after
+  three failures, so a dead DSP cannot turn into a firmware reboot loop; the probe prints the counters
 - DSP is powered only while something records (~120 ms start-up)
 - Repeated recording sessions; coexists with AppleHDA/AppleALC
 - Installer package for the Core Audio plug-in that checks the kext version first
@@ -88,7 +89,7 @@ Maintenance:
     sudo tools/install.sh          # kext -> ESP, plug-in -> /Library (backs up config.plist)
     tools/verify.sh                # boot-arg, ESP copy, loaded kext, DSP state, Core Audio device
     sudo tools/uninstall.sh --yes  # removes the kext, -tgldmic and the plug-in
-    make -C hal test               # 2 s capture self-test (frame count and clipping)
+    make -C hal test               # 2 s capture self-test (frame count, peak >= -0.5 dBFS = saturation, clipped samples)
 
 | Path | What |
 |---|---|

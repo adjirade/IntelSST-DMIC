@@ -13,6 +13,10 @@
 #include "../kext/TGLDmic/TGLDmicShared.h"
 
 #define RING_FRAMES 8192u
+#define FULL_SCALE 2147483648.0
+// "at full scale" for the saturation report: -0.009 dBFS, so a sample the DSP clamped to the int32
+// limits is counted even though 20*log10() would round it to 0.0 dBFS.
+#define SAT_LEVEL 0.999
 
 static void wav_header(FILE *f, uint32_t frames) {
     uint32_t data = frames * 8, riff = 36 + data, fmtlen = 16, rate = 48000, brate = rate * 8;
@@ -47,9 +51,10 @@ int main(int argc, char **argv) {
     printf("start: 0x%x\n", kr);
     if (kr) return 1;
 
-    uint64_t st[4] = {0}; uint32_t ns = 4;
+    uint64_t st[6] = {0}; uint32_t ns = 6;
     if (!IOConnectCallScalarMethod(c, kTGLDmicMethodGetStats, NULL, 0, st, &ns))
-        printf("stats: watchdog restarts %llu, last 0x%llx, dsp %llu, clients %llu\n", st[0], st[1], st[2], st[3]);
+        printf("stats: watchdog restarts %llu, last 0x%llx, dsp %llu, clients %llu, failed streak %llu, "
+               "checks skipped %llu\n", st[0], st[1], st[2], st[3], st[4], st[5]);
 
     // "cycle": one continuous stream, gain changed every segment, so ambient drift cannot fake a step.
     if (argc > 1 && strcmp(argv[1], "cycle") == 0) {
@@ -61,7 +66,7 @@ int main(int argc, char **argv) {
             uint64_t raw = gains[g];
             IOConnectCallScalarMethod(c, kTGLDmicMethodSetGain, &raw, 1, NULL, NULL);
             usleep(300000);                                   // settle
-            double ss = 0, pk = 0; uint32_t n = 0;
+            double ss = 0, pk = 0; uint32_t n = 0, sat = 0;
             for (int poll = 0; poll < 80; poll++) {            // ~0.8 s
                 usleep(10000);
                 uint64_t out[3] = {0}; uint32_t m = 3;
@@ -70,14 +75,15 @@ int main(int argc, char **argv) {
                 if (last == UINT32_MAX) { last = pos; continue; }
                 uint32_t avail = (pos + RING_FRAMES - last) % RING_FRAMES;
                 for (uint32_t i = 0; i < avail; i++) {
-                    double x = ring[((last + i) % RING_FRAMES) * 2] / 2147483648.0;
+                    double x = ring[((last + i) % RING_FRAMES) * 2] / FULL_SCALE;
                     ss += x * x; n++;
                     if (fabs(x) > pk) pk = fabs(x);
+                    if (fabs(x) >= SAT_LEVEL) sat++;
                 }
                 last = pos;
             }
-            printf("gain 0x%05x: rms %6.2f dBFS  peak %6.2f dBFS  (%u frames)\n", gains[g],
-                   n ? 20 * log10(sqrt(ss / n)) : -999.0, pk ? 20 * log10(pk) : -999.0, n);
+            printf("gain 0x%05x: rms %6.2f dBFS  peak %6.2f dBFS  clip %u  (%u frames)\n", gains[g],
+                   n ? 20 * log10(sqrt(ss / n)) : -999.0, pk ? 20 * log10(pk) : -999.0, sat, n);
         }
         IOConnectCallScalarMethod(c, kTGLDmicMethodStop, NULL, 0, NULL, NULL);
         IOServiceClose(c);
@@ -111,10 +117,15 @@ int main(int argc, char **argv) {
     printf("captured %u frames in %.2f s (%.0f frames/s, %llu polls)\n", got, el, got / el, polls);
 
     for (int ch = 0; ch < 2; ch++) {
-        double ss = 0, pk = 0;
-        for (uint32_t i = 0; i < got; i++) { double x = buf[i * 2 + ch] / 2147483648.0; ss += x * x; if (fabs(x) > pk) pk = fabs(x); }
+        double ss = 0, pk = 0; uint32_t sat = 0;
+        for (uint32_t i = 0; i < got; i++) {
+            double x = buf[i * 2 + ch] / FULL_SCALE; ss += x * x;
+            if (fabs(x) > pk) pk = fabs(x);
+            if (fabs(x) >= SAT_LEVEL) sat++;
+        }
         double rms = got ? sqrt(ss / got) : 0;
-        printf("  ch%d: rms %6.1f dBFS  peak %6.1f dBFS\n", ch, rms > 0 ? 20 * log10(rms) : -999, pk > 0 ? 20 * log10(pk) : -999);
+        printf("  ch%d: rms %6.2f dBFS  peak %6.2f dBFS  clip %u\n", ch, rms > 0 ? 20 * log10(rms) : -999,
+               pk > 0 ? 20 * log10(pk) : -999, sat);
     }
     if (wav) {
         FILE *f = fopen(wav, "wb");

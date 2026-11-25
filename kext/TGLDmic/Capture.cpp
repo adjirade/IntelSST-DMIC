@@ -298,47 +298,82 @@ IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t
 }
 
 // Called from readPosition(): only looks at the DSP, recovery happens only when it is really gone.
+// One call per second (readPosition polls every IO period), so the backoff is counted in ticks.
 void TGLDmic::serviceWatchdog() {
-    if (!streaming || dspAlive(false)) return;
+    if (!streaming) return;
+    if (dspAlive(false)) {
+        // The firmware came back by itself (or the controller was reset): hand out a fresh budget.
+        if (wdFailStreak || lastRestartState == 3) {
+            LOG("svc: watchdog: DSP healthy again, restart budget reset (was %u failed attempts)", wdFailStreak);
+            wdFailStreak = 0; wdBackoffChecks = 0; lastRestartState = 0;
+            publish();
+        }
+        return;
+    }
+    if (wdFailStreak >= kWdMaxFailStreak) return;      // gave up: no more firmware reboots in a loop
+    if (wdBackoffChecks) {
+        if (--wdBackoffChecks == 0)
+            LOG("svc: watchdog: backoff over, retrying (%u/%u attempts used)", wdFailStreak, kWdMaxFailStreak);
+        else
+            wdSkipped++;
+        return;
+    }
     recoverStream("DSP not alive");
 }
 
 // A firmware crash, a controller D3 or a stuck DMA used to leave the microphone silent until the next
 // reboot. Rebuild the whole pipeline instead: stop what is left, re-boot the firmware if the core is
-// gone, then replay the setup/start IPC the same way gatedStart() does.
+// gone, then replay the setup/start IPC the same way gatedStart() does. A failed attempt is not
+// retried immediately: the wait doubles each time and the whole recovery is abandoned after
+// kWdMaxFailStreak failures, so a dead DSP cannot turn into a reboot storm.
 void TGLDmic::recoverStream(const char *why) {
-    LOG("svc: watchdog: %s - restarting the capture pipeline", why);
+    LOG("svc: watchdog: %s - restarting the capture pipeline (attempt %u/%u)", why, wdFailStreak + 1,
+        kWdMaxFailStreak);
     if (streaming || setupDone) pipelineStop();
     keepRunning = true;
+    const char *failStage = nullptr;
     if (!dspAlive(false)) {
         LOG("svc: watchdog: DSP core is down, booting the firmware again");
         bootState = 0;
-        if (!bootDsp()) {
-            lastRestartState = 2;
-            LOG("svc: watchdog: firmware boot failed (%s)", bootResult);
-            publish();
-            return;
-        }
+        if (!bootDsp()) failStage = bootResult;
     }
-    if (!pipelineStart()) {
-        lastRestartState = 2;
-        LOG("svc: watchdog: restart failed (%s)", captureResult);
+    if (!failStage && !pipelineStart()) failStage = captureResult;
+
+    if (failStage) {
+        wdFailStreak++;
+        // 2, 4, 8, 16, 32 -> capped at one minute between attempts.
+        uint32_t delay = 1u << (wdFailStreak > 5 ? 5 : wdFailStreak);
+        if (delay > 60) delay = 60;
+        if (wdFailStreak >= kWdMaxFailStreak) {
+            wdBackoffChecks = 0;
+            lastRestartState = 3;
+            LOG("svc: watchdog: giving up after %u failed attempts (%s) - the mic stays silent until the "
+                "DSP recovers or the machine restarts", wdFailStreak, failStage);
+        } else {
+            wdBackoffChecks = delay;
+            lastRestartState = 2;
+            LOG("svc: watchdog: restart failed (%s), next attempt in ~%u s", failStage, delay);
+        }
         publish();
         return;
     }
     restarts++;
     lastRestartState = 1;
+    wdFailStreak = 0;
+    wdBackoffChecks = 0;
     LOG("svc: watchdog: streaming again (restart %u)", restarts);
     publish();
 }
 
 IOReturn TGLDmic::readStats(uint64_t *out, uint32_t *count) {
-    if (!out || !count || *count < 4) return kIOReturnBadArgument;
+    if (!out || !count || *count < 6) return kIOReturnBadArgument;
     out[0] = restarts;
     out[1] = lastRestartState;
     out[2] = dspAlive() ? 1 : 0;
     out[3] = startCount;
-    *count = 4;
+    out[4] = wdFailStreak;
+    out[5] = wdSkipped;
+    *count = 6;
     return kIOReturnSuccess;
 }
 
