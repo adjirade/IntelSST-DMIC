@@ -47,6 +47,39 @@ int main(int argc, char **argv) {
     printf("start: 0x%x\n", kr);
     if (kr) return 1;
 
+    // "cycle": one continuous stream, gain changed every segment, so ambient drift cannot fake a step.
+    if (argc > 1 && strcmp(argv[1], "cycle") == 0) {
+        uint32_t gains[8] = { 0x10000u, 0x8000u, 0x4000u, 0x10000u };
+        unsigned nGains = argc > 2 ? 0 : 4;
+        for (int a = 2; a < argc && nGains < 8; a++) gains[nGains++] = (uint32_t)strtoull(argv[a], NULL, 0);
+        uint32_t last = UINT32_MAX;
+        for (unsigned g = 0; g < nGains; g++) {
+            uint64_t raw = gains[g];
+            IOConnectCallScalarMethod(c, kTGLDmicMethodSetGain, &raw, 1, NULL, NULL);
+            usleep(300000);                                   // settle
+            double ss = 0, pk = 0; uint32_t n = 0;
+            for (int poll = 0; poll < 80; poll++) {            // ~0.8 s
+                usleep(10000);
+                uint64_t out[3] = {0}; uint32_t m = 3;
+                if (IOConnectCallScalarMethod(c, kTGLDmicMethodGetPosition, NULL, 0, out, &m)) break;
+                uint32_t pos = (uint32_t)(out[0] / 8) % RING_FRAMES;
+                if (last == UINT32_MAX) { last = pos; continue; }
+                uint32_t avail = (pos + RING_FRAMES - last) % RING_FRAMES;
+                for (uint32_t i = 0; i < avail; i++) {
+                    double x = ring[((last + i) % RING_FRAMES) * 2] / 2147483648.0;
+                    ss += x * x; n++;
+                    if (fabs(x) > pk) pk = fabs(x);
+                }
+                last = pos;
+            }
+            printf("gain 0x%05x: rms %6.2f dBFS  peak %6.2f dBFS  (%u frames)\n", gains[g],
+                   n ? 20 * log10(sqrt(ss / n)) : -999.0, pk ? 20 * log10(pk) : -999.0, n);
+        }
+        IOConnectCallScalarMethod(c, kTGLDmicMethodStop, NULL, 0, NULL, NULL);
+        IOServiceClose(c);
+        return 0;
+    }
+
     if (argc > 3) {
         uint64_t raw = strtoull(argv[3], NULL, 0), none = 0;
         kr = IOConnectCallScalarMethod(c, kTGLDmicMethodSetGain, &raw, 1, NULL, NULL);
