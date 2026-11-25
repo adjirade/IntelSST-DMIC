@@ -12,6 +12,7 @@ const IOExternalMethodDispatch TGLDmicUserClient::sMethods[kTGLDmicMethodCount] 
     { &TGLDmicUserClient::sStop,        0, 0, 0, 0 },
     { &TGLDmicUserClient::sGetPosition, 0, 0, 3, 0 },
     { &TGLDmicUserClient::sSetGain,      1, 0, 0, 0 },
+    { &TGLDmicUserClient::sGetStats,     0, 0, 4, 0 },
 };
 
 bool TGLDmicUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
@@ -89,6 +90,16 @@ IOReturn TGLDmicUserClient::sSetGain(OSObject *target, void *, IOExternalMethodA
     auto self = OSDynamicCast(TGLDmicUserClient, target);
     if (!self || !self->owner) return kIOReturnNotAttached;
     return self->owner->setDmicGain((uint32_t)args->scalarInput[0]);
+}
+
+IOReturn TGLDmicUserClient::sGetStats(OSObject *target, void *, IOExternalMethodArguments *args) {
+    auto self = OSDynamicCast(TGLDmicUserClient, target);
+    if (!self || !self->owner) return kIOReturnNotAttached;
+    uint64_t out[4] = {};
+    uint32_t n = 4;
+    IOReturn r = self->owner->readStats(out, &n);
+    for (uint32_t i = 0; i < n && i < 4; i++) args->scalarOutput[i] = out[i];
+    return r;
 }
 
 IOReturn TGLDmicUserClient::sGetPosition(OSObject *target, void *, IOExternalMethodArguments *args) {

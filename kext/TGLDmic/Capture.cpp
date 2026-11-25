@@ -286,11 +286,59 @@ IOReturn TGLDmic::clientStop()  { return gate ? gate->runAction(gatedStop) : kIO
 
 IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *gen) {
     if (!streaming || !hda) return kIOReturnNotReady;
+    // The HAL polls this every IO period (~171 ms), so six calls is about a second: cheap enough to
+    // check the DSP is still running, often enough to recover before a call drops out.
+    if (++wdCalls >= 6) { wdCalls = 0; serviceWatchdog(); }
     uint32_t d = r32(VS_DPIB_BASE + VS_DPIB_STRIDE * capInIndex);
     *hostTime = mach_absolute_time();
     if (d == 0xFFFFFFFF) return kIOReturnNoDevice;
     *dpibBytes = d % RING_BYTES;
     *gen = generation;
+    return kIOReturnSuccess;
+}
+
+// Called from readPosition(): only looks at the DSP, recovery happens only when it is really gone.
+void TGLDmic::serviceWatchdog() {
+    if (!streaming || dspAlive(false)) return;
+    recoverStream("DSP not alive");
+}
+
+// A firmware crash, a controller D3 or a stuck DMA used to leave the microphone silent until the next
+// reboot. Rebuild the whole pipeline instead: stop what is left, re-boot the firmware if the core is
+// gone, then replay the setup/start IPC the same way gatedStart() does.
+void TGLDmic::recoverStream(const char *why) {
+    LOG("svc: watchdog: %s - restarting the capture pipeline", why);
+    if (streaming || setupDone) pipelineStop();
+    keepRunning = true;
+    if (!dspAlive(false)) {
+        LOG("svc: watchdog: DSP core is down, booting the firmware again");
+        bootState = 0;
+        if (!bootDsp()) {
+            lastRestartState = 2;
+            LOG("svc: watchdog: firmware boot failed (%s)", bootResult);
+            publish();
+            return;
+        }
+    }
+    if (!pipelineStart()) {
+        lastRestartState = 2;
+        LOG("svc: watchdog: restart failed (%s)", captureResult);
+        publish();
+        return;
+    }
+    restarts++;
+    lastRestartState = 1;
+    LOG("svc: watchdog: streaming again (restart %u)", restarts);
+    publish();
+}
+
+IOReturn TGLDmic::readStats(uint64_t *out, uint32_t *count) {
+    if (!out || !count || *count < 4) return kIOReturnBadArgument;
+    out[0] = restarts;
+    out[1] = lastRestartState;
+    out[2] = dspAlive() ? 1 : 0;
+    out[3] = startCount;
+    *count = 4;
     return kIOReturnSuccess;
 }
 

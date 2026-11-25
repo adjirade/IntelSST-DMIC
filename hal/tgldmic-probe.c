@@ -47,6 +47,10 @@ int main(int argc, char **argv) {
     printf("start: 0x%x\n", kr);
     if (kr) return 1;
 
+    uint64_t st[4] = {0}; uint32_t ns = 4;
+    if (!IOConnectCallScalarMethod(c, kTGLDmicMethodGetStats, NULL, 0, st, &ns))
+        printf("stats: watchdog restarts %llu, last 0x%llx, dsp %llu, clients %llu\n", st[0], st[1], st[2], st[3]);
+
     // "cycle": one continuous stream, gain changed every segment, so ambient drift cannot fake a step.
     if (argc > 1 && strcmp(argv[1], "cycle") == 0) {
         uint32_t gains[8] = { 0x10000u, 0x8000u, 0x4000u, 0x10000u };

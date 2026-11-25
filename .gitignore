@@ -5,3 +5,6 @@ kext/build/
 hal/build/
 dist/
 .DS_Store
+
+# config.plist backups made by tools/install.sh and tools/uninstall.sh
+esp-backup-*/

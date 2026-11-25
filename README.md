@@ -21,7 +21,10 @@ TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to ma
 
 ## Features
 - Standard Core Audio input device: shows up in System Settings and any recording app (tested: Voice Memos, QuickTime)
-- Stereo 48 kHz, input gain 0–36 dB via the macOS input volume slider
+- Stereo 48 kHz, input gain 0–18 dB via the macOS input volume slider, applied in the DSP (Dmic0 volume)
+  with a soft-knee limiter on top so a loud voice compresses instead of clipping
+- Watchdog: if the firmware or the DMA dies mid-session the pipeline is rebuilt instead of staying silent
+  until the next reboot
 - DSP is powered only while something records (~120 ms start-up)
 - Repeated recording sessions; coexists with AppleHDA/AppleALC
 - Installer package for the Core Audio plug-in that checks the kext version first
@@ -79,6 +82,13 @@ Locally on macOS with Xcode command-line tools and [MacKernelSDK](https://github
     make -C hal
 
 `tools/set-version.sh X.Y.Z` sets the version in every place.
+
+Maintenance:
+
+    sudo tools/install.sh          # kext -> ESP, plug-in -> /Library (backs up config.plist)
+    tools/verify.sh                # boot-arg, ESP copy, loaded kext, DSP state, Core Audio device
+    sudo tools/uninstall.sh --yes  # removes the kext, -tgldmic and the plug-in
+    make -C hal test               # 2 s capture self-test (frame count and clipping)
 
 | Path | What |
 |---|---|

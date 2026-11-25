@@ -30,6 +30,7 @@ public:
     IOReturn clientStop();
     IOReturn readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *generation);
     IOReturn setDmicGain(uint32_t raw);           // Dmic0 volume, Q8.16 linear (0x10000 = 0 dB)
+    IOReturn readStats(uint64_t *out, uint32_t *count);   // watchdog restarts, last restart, dsp alive, clients
     IOMemoryDescriptor *ringMemory();             // retained; nullptr if not allocated
     uint32_t stateBits();                         // bit0 dsp up, bit1 streaming, bit2 service mode
     IOService *probe(IOService *provider, SInt32 *score) override;
@@ -135,6 +136,7 @@ private:
     void pipelineStop();
     bool dspAlive(bool logReason = false);
     void watchdog();
+    void serviceWatchdog();
     uint32_t wdPm {0xFFFF}, wdGctl {0}, wdAdspcs {0}, wdTicks {0};
     bool captureTest();
 
@@ -146,6 +148,12 @@ private:
     uint32_t startCount {0};
     uint64_t generation {0};
     uint32_t dmicGainRaw {0xe428};    // the -1 dB default seen in the Linux trace
+    // Watchdog: a long call must not end up with a silent mic because the firmware or the DMA died.
+    // readPosition() checks the DSP about once a second while streaming and rebuilds the pipeline.
+    uint32_t wdCalls {0};
+    uint32_t restarts {0};
+    uint32_t lastRestartState {0};    // 0 never, 1 ok, 2 failed
+    void recoverStream(const char *why);
     static IOReturn gatedSetGain(OSObject *o, void *, void *, void *, void *);
     IOCommandGate *gate {nullptr};
     static IOReturn gatedStart(OSObject *o, void *, void *, void *, void *);

@@ -41,7 +41,7 @@ static const UInt32 kRingFrames = 0x10000 / kRingFrameBytes; // 8192 frames in t
 static const UInt32 kZeroTimeStampPeriod = kRingFrames;
 static const UInt32 kSafetyOffset = 256;
 static const UInt32 kLatency = 48;                       // ~1 ms DSP period
-static const Float32 kVolumeMinDB = 0.0f, kVolumeMaxDB = 36.0f, kVolumeDefaultDB = 24.0f;
+static const Float32 kVolumeMinDB = 0.0f, kVolumeMaxDB = 18.0f, kVolumeDefaultDB = 12.0f;
 
 static os_log_t gLog;
 #define LOG(...) os_log(gLog, __VA_ARGS__)
@@ -54,7 +54,7 @@ static AudioServerPlugInHostRef gHost = nullptr;
 static UInt32 gRefCount = 0;
 static UInt64 gIORunning = 0;
 static std::atomic<Float32> gVolumeDB { kVolumeDefaultDB };
-static std::atomic<Float32> gGain { 15.85f };            // 10^(24/20)
+static std::atomic<Float32> gGain { 3.981f };            // 10^(12/20)
 static std::atomic<int> gKernelGain { 0 };               // 1: the DSP (Dmic0 widget) applies the volume
 static int gChannelMode = 0;                             // 0: ch0/1, 1: ch2/3, 2: 4ch blend
 
@@ -173,6 +173,7 @@ static bool updatePosition() {
     UInt32 pos = (UInt32)(out[0] / kRingFrameBytes) % kRingFrames;
     UInt64 host = out[1];
     if (out[2] != gGeneration || gLastHost == 0) {
+        if (gLastHost != 0) LOG("TGLDmic: kernel restarted the stream (generation %llu)", out[2]);
         gGeneration = out[2]; gTotalFrames = pos; gLastPosFrames = pos; gLastHost = host;
         gTimeStampSeed++;
         fitReset();
@@ -707,6 +708,16 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjec
     return (inDriver == gDriverRef && inDevice == kObjectID_Device) ? kAudioHardwareNoError : kAudioHardwareBadObjectError;
 }
 
+// Soft knee above 0.85 instead of a hard clamp: a loud voice is compressed by at most ~2.7 dB rather
+// than clipping square (with the DSP doing the gain, the ring holds the already-amplified signal).
+static inline Float32 softClip(Float32 x) {
+    const Float32 knee = 0.85f;
+    Float32 a = fabsf(x);
+    if (a <= knee) return x;
+    Float32 y = knee + (1.0f - knee) * tanhf((a - knee) / (1.0f - knee));
+    return x < 0.0f ? -y : y;
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevice, AudioObjectID inStream,
                               UInt32, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle,
                               void *mainBuffer, void *) {
@@ -731,8 +742,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
             l = (Float32)f[0] * g;
             r = (Float32)f[1] * g;
         }
-        out[2 * i]     = l > 1.f ? 1.f : l < -1.f ? -1.f : l;
-        out[2 * i + 1] = r > 1.f ? 1.f : r < -1.f ? -1.f : r;
+        out[2 * i]     = softClip(l);
+        out[2 * i + 1] = softClip(r);
     }
     return kAudioHardwareNoError;
 }

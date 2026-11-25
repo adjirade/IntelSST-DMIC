@@ -18,5 +18,8 @@ build/tgldmic-probe: tgldmic-probe.c ../kext/TGLDmic/TGLDmicShared.h
 	clang $(ARCH) -std=c11 -O2 -Wall -o $@ tgldmic-probe.c -framework IOKit
 	codesign -f -s - $@ || true
 
+test: build/tgldmic-probe
+	./selftest.sh
+
 clean:
 	rm -rf build
