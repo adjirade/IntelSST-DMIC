@@ -1,112 +1,126 @@
-<p align="center">
-  <img src="assets/tgldmic-icon-256.png" width="200" alt="TGLDmic logo">
-</p>
+# IntelSST-DMIC
 
-<h1 align="center">TGLDmic</h1>
+Internal-microphone driver for Intel laptops on macOS, built on the Intel Smart Sound
+Technology (SST / cAVS) DSP. This is a fork of [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic)
+adapted for **Raptor Lake** and validated on the machine this collection belongs to.
 
-<p align="center"><a href="https://hits.sh/github.com/labrouss/TGLDmic/"><img src="https://hits.sh/github.com/labrouss/TGLDmic.svg?view=today-total&style=flat-square&label=visits" alt="visits"></a></p>
+```
+Apps → Core Audio → TGLDmic.driver (HAL plug-in) → TGLDmic.kext → cAVS DSP (SOF) → PDM mics
+                       ring buffer + timestamps      boots firmware,    capture pipeline
+                                                     sets up DMA        DMIC0 → PCM
+```
 
-<p align="center"><b>Tiger Lake & Comet Lake microphone driver for macOS</b><br>
-Internal digital microphones (DMIC) of Intel Tiger Lake and Comet Lake / Cannon Lake laptops (including ThinkPad X1 Carbon Gen 7) via the Intel Smart Sound DSP (SOF)</p>
+On hybrid Intel laptops the built-in microphones are not wired to the HDA codec, so
+AppleALC / HDAUniversal can only give you speakers and the headset jack. The mics hang
+off the Smart Sound DSP. This driver loads Intel's production-signed Sound Open Firmware
+image into that DSP, replays the IPC sequence Linux uses to build the DMIC capture
+pipeline, and streams PCM into a ring buffer that the Core Audio plug-in exposes as
+**Internal Microphone (TGLDmic)**.
 
-> [!NOTE]
-> **This fork is adapted for Comet Lake (CML) ThinkPad X1 Carbon Gen 7 (X1C7) from [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic).** It introduces cAVS 1.8 platform support, dynamic core power gating, dual embedded Intel production SOF v2.2 firmware (`sof-cml.ri` & `sof-tgl.ri`), dynamic input stream allocation, and 4-channel microphone routing modes.
+## Tested hardware
 
-> Unofficial community project. Not affiliated with or endorsed by Intel, Apple or any laptop vendor.
-
-On modern Intel laptops (Tiger Lake, Comet Lake, Whiskey Lake, etc.) the built-in digital microphones are not wired to the HDA codec but to the
-Smart Sound DSP (cAVS), so AppleALC cannot make them work and hackintoshes end up without an internal mic.
-TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to macOS as a normal input device,
-**Internal Microphone (TGLDmic)**. It runs next to AppleHDA/AppleALC, which keep speakers and headset.
-
-## Features
-- Standard Core Audio input device: shows up in System Settings and any recording app (tested: Voice Memos, QuickTime)
-- Stereo 48 kHz, input gain 0–18 dB via the macOS input volume slider, applied in the DSP (Dmic0 volume)
-  with a soft-knee limiter on top so a loud voice compresses instead of clipping
-- Watchdog: if the firmware or the DMA dies mid-session the pipeline is rebuilt instead of staying silent
-  until the next reboot. A failed restart backs off (2, 4, 8 s … capped at a minute) and gives up after
-  three failures, so a dead DSP cannot turn into a firmware reboot loop; the probe prints the counters
-- DSP is powered only while something records (~120 ms start-up)
-- Repeated recording sessions; coexists with AppleHDA/AppleALC
-- Installer package for the Core Audio plug-in that checks the kext version first
-- Dual architecture support: Intel cAVS 2.5 (Tiger Lake) & cAVS 1.8 (Comet Lake / Cannon Lake / Coffee Lake)
-
-## Compatibility
 | | |
 |---|---|
-| Supported (Comet Lake / CFL) | Intel Smart Sound DSP `8086:02C8`: Comet Lake **LP** (10th-gen Core, e.g. **Lenovo ThinkPad X1 Carbon Gen 7** i7-10710U / i5-10210U)<br>Intel Smart Sound DSP `8086:9DC8`: Cannon Lake / Whiskey Lake **LP** (e.g. ThinkPad X1 Carbon Gen 7 i7-8565U)<br>Intel Smart Sound DSP `8086:06C8`, `8086:A348`: Comet Lake-H, Coffee Lake-H |
-| Supported (Tiger Lake) | Intel Smart Sound DSP `8086:A0C8`: Tiger Lake **LP** (11th-gen Core, UP3/UP4)<br>Intel Smart Sound DSP `8086:43C8`: Tiger Lake **H** |
-| Tested hardware | **Lenovo ThinkPad X1 Carbon Gen 7** (Comet Lake i7-10710U, 4 PDM mics, ALC285)<br>**HP EliteBook 840 G8** (Tiger Lake i5-1135G7, 4 PDM mics, ALC285) |
-| macOS | Ventura, Sonoma, Sequoia, Tahoe tested / supported |
-| Audio driver | Works next to **AppleALC/AppleHDA** or **HDAUniversal** (speakers and headset stay with them) |
+| Machine | **MSI Katana 15 B13VFK** (MS-1585), BIOS EC 1585EMS1 |
+| CPU / platform | **i7-13620H**, Raptor Lake-P, cAVS 2.5 |
+| Mics | 2-channel PDM array on the DSP |
+| Audio | HDAUniversal (`NMHDA.kext`) keeps speakers and jack; this driver adds the mics |
+| macOS | 26.7.3 (25G342), Darwin 25 |
+| State on this machine | `BootResult = OK FW_READY`, `TGLDmicPhase = 4`, `Streaming = No` when idle; Core Audio shows **Internal Microphone (TGLDmic)** as default input |
 
-> **Device-id spoof:** OpenCore configs usually spoof the audio controller as `34C8` or `9DC8` for AppleALC.
-> TGLDmic matches those spoof IDs too, detects the underlying hardware platform family, and boots the matching Intel-signed SOF firmware (`sof-cml.ri` for Comet Lake or `sof-tgl.ri` for Tiger Lake).
+Upstream platforms are still supported by the same source tree: Comet Lake / Cannon
+Lake / Coffee Lake LP (`8086:02C8`, `8086:9DC8`, `8086:06C8`, `8086:A348`) and Tiger Lake
+(`8086:A0C8`, `8086:43C8`). Firmware selection is automatic from the detected platform.
+
+## What this fork adds
+
+| Change | Why |
+|---|---|
+| **Raptor Lake 2-channel DMIC capture** (`sof-rpl.ri`) | the reference laptop has a 2-mic array, not the 4-mic X1 Carbon layout; the topology and channel map had to match |
+| DSP-side input gain | the macOS input slider changes a gain stage inside the DSP (Dmic0 volume) with a soft-knee limiter on top, so a loud voice compresses instead of clipping |
+| Watchdog with backoff and give-up | a dead DSP is rebuilt (2, 4, 8 s … capped at 60 s); after three failures it stops instead of turning into a firmware reboot loop |
+| `tgldmic-probe` in-stream gain cycle | lets you sweep the gain while capturing, without restarting the stream |
+| Maintenance scripts (`tools/verify.sh`, `install.sh`, `uninstall.sh`) | one read-only health check and reversible install |
 
 ## Install
-Download both files from [Releases](../../releases):
 
-| File | What |
-|---|---|
-| `TGLDmic-<version>-kext.zip` | `TGLDmic.kext` for OpenCore + test tools |
-| `TGLDmic-<version>.pkg` | Installer for the Core Audio plug-in |
+1. `TGLDmic.kext` → `EFI/OC/Kexts/`, and into `Kernel > Add` **after** the audio driver
+   (`NMHDA`/`AppleALC`), then reboot with boot-arg `-tgldmic`.
+2. Core Audio plug-in: run `pkg/`'s installer or `sudo hal/install-hal.sh`. It checks
+   that the matching kext is loaded before installing `TGLDmic.driver` into
+   `/Library/Audio/Plug-Ins/HAL`.
+3. System Settings → Sound → Input → **Internal Microphone (TGLDmic)**.
 
-1. Add `TGLDmic.kext` to `EFI/OC/Kexts` and to `Kernel > Add` in `config.plist`, **after AppleALC**.
-2. Add `-tgldmic` to `boot-args` and reboot.
-3. Run `TGLDmic-<version>.pkg`. It checks that the matching kext is loaded before installing.
-4. Pick **Internal Microphone (TGLDmic)** under **System Settings → Sound → Input**.
+Checks:
 
-Full steps, troubleshooting and removal: [docs/INSTALL.md](docs/INSTALL.md).
-
-## How it works
+```bash
+ioreg -l -w0 -c TGLDmic | grep -E '"BootResult"|"TGLDmicPhase"|"Streaming"'
+# expect: BootResult = "OK FW_READY", TGLDmicPhase = 4, Streaming = No
+tools/verify.sh          # boot-arg, ESP copy, loaded kext, DSP state, plug-in, Core Audio device
+./tgldmic-probe 3 probe.wav
 ```
- Apps ─▶ Core Audio ─▶ TGLDmic.driver (HAL plug-in) ─▶ TGLDmic.kext ─▶ Smart Sound DSP (SOF) ─▶ PDM mics
-                         ring buffer + timestamps      boots firmware,      capture pipeline
-                                                       sets up DMA          DMIC0 → PCM
+
+`tgldmic-probe` prints the frame rate and level: about 48 000 frames/s, −60 dBFS when
+quiet, −50…−30 dBFS when talking.
+
+## Build
+
+```bash
+make -C kext SDK=/path/to/MacKernelSDK     # TGLDmic.kext (embeds the three .ri images)
+make -C hal                                # TGLDmic.driver + tgldmic-probe
+tools/set-version.sh X.Y.Z                 # bump version everywhere
+sudo tools/install.sh                      # kext → ESP, plug-in → /Library (backs up config.plist)
+tools/verify.sh
+sudo tools/uninstall.sh --yes              # full removal
 ```
-The kext loads the Intel-signed SOF firmware into the DSP, replays the IPC messages Linux uses to
-build the DMIC capture pipeline, and streams the audio into a ring buffer by DMA. The HAL plug-in
-maps that ring and presents it to Core Audio. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Your laptop is not working?
-The pipeline setup is recorded from the reference machine. If the mic stays silent on your laptop:
-1. Boot an Ubuntu live USB and run `sudo bash linux/capture-sof-dmic.sh`. It records no audio into the tarball.
-2. Open an issue with the tarball and `ioreg -l -w0 -c TGLDmic` from macOS.
-
-Debug boot args and test procedures: [docs/TESTING.md](docs/TESTING.md).
-
-## Building
-GitHub Actions builds both files on every push, and attaches them to a Release for `v*` tags.
-Locally on macOS with Xcode command-line tools and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK):
-
-    make -C kext SDK=/path/to/MacKernelSDK
-    make -C hal
-
-`tools/set-version.sh X.Y.Z` sets the version in every place.
-
-Maintenance:
-
-    sudo tools/install.sh          # kext -> ESP, plug-in -> /Library (backs up config.plist)
-    tools/verify.sh                # boot-arg, ESP copy, loaded kext, DSP state, Core Audio device
-    sudo tools/uninstall.sh --yes  # removes the kext, -tgldmic and the plug-in
-    make -C hal test               # 2 s capture self-test (frame count, peak >= -0.5 dBFS = saturation, clipped samples)
+The firmware is embedded at build time by `tools/gen-fw.py`. Only **Intel
+production-signed** images work: the CSME rejects community-signed builds with ROM
+error 44.
 
 | Path | What |
 |---|---|
-| `kext/` | Kernel driver `TGLDmic.kext` |
-| `hal/` | Core Audio plug-in `TGLDmic.driver`, `tgldmic-probe` |
-| `pkg/` | Installer package sources |
-| `firmware/` | Intel-signed SOF firmware embedded in the kext |
-| `linux/` | Capture tool and IPC extractor |
-| `captures/` | Reference captures (logs, NHLT, topology; no audio) |
-| `tools/` | Build and diagnostic helpers |
-| `docs/` | Install, testing, architecture |
+| `kext/` | kernel driver `TGLDmic.kext` |
+| `hal/` | Core Audio plug-in, `tgldmic-probe`, HAL install/uninstall scripts |
+| `pkg/` | installer package sources |
+| `firmware/intel/` | `sof-tgl.ri`, `sof-cml.ri`, `sof-rpl.ri` (unmodified, Intel-signed) |
+| `linux/` | Linux-side capture and SOF IPC trace tools |
+| `captures/` | reference logs/topology (no audio) |
+| `tools/` | build and diagnostic helpers |
+| `docs/` | `INSTALL.md`, `ARCHITECTURE.md`, `TESTING.md`, `KEXT-README.md` |
 
-## Credits
-- [labrouss](https://github.com/labrouss) - for the original TGLDmic
-- [Sound Open Firmware](https://github.com/thesofproject) — the DSP firmware and the Linux driver this work is based on
-- [acidanthera](https://github.com/acidanthera) — MacKernelSDK, OpenCore, AppleALC
+Firmware used on this laptop: `sof-rpl.ri` (SHA-256
+`294e5a51b1d3fc4ceda57780927c2a2ec95bb5d23477f879a9fb648c6c01cb30`).
 
-## Licence
-TGLDmic is BSD-3-Clause ([LICENSE](LICENSE)). The embedded SOF firmware is Intel's, redistributed
+## Troubleshooting
+
+```bash
+log show --last boot --predicate 'eventMessage CONTAINS "TGLDmic: "' --info
+ioreg -l -w0 -c TGLDmic | grep -o '"Log" = .*'    # last 128 log lines, one string
+python3 tools/list-audio-devices.py               # is the device published by Core Audio?
+```
+
+- **Silent capture**: check `TGLDmicPhase`; 4 with `BootResult = OK` means the pipeline
+  is up and the problem is downstream (input device, gain, app permission).
+- **Mic not listed**: plug-in not installed or `coreaudiod` not restarted
+  (`sudo killall coreaudiod`).
+- **Different laptop**: boot an Ubuntu live USB and run
+  `sudo bash linux/capture-sof-dmic.sh`, then open an issue with the tarball plus
+  `ioreg -l -w0 -c TGLDmic` — the tarball contains no audio.
+
+## Limits
+
+- The DSP is powered only while something records; the first ~120 ms of a session boot
+  the firmware. While recording, the HDA PCI device is held in D0 so the HDA driver
+  cannot power the DSP down mid-stream.
+- Sleep while recording stops the stream cleanly; recording after wake re-boots the DSP.
+- Gain and routing are software-side; there is no hardware mixer.
+
+## Credits & licence
+
+Original project: [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic).
+Firmware and Linux reference driver: [Sound Open Firmware](https://github.com/thesofproject).
+Build system and kext scaffolding: [acidanthera](https://github.com/acidanthera) (MacKernelSDK, Lilu).
+
+BSD-3-Clause ([LICENSE](LICENSE)). The embedded SOF firmware is Intel's, redistributed
 unmodified under [firmware/LICENCE.Intel](firmware/LICENCE.Intel).
