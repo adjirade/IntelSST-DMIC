@@ -128,6 +128,10 @@ make -C hal test           # 2 s capture self-test (frame count, peak >= -0.5 dB
 - Sound Open Firmware - the DSP firmware and the Linux driver this work is based on
 - acidanthera - MacKernelSDK, OpenCore, AppleALC
 
+## Screenshot
+
+![Desktop screenshot](assets/screenshots/desktop.png)
+
 ## License
 
 TGLDmic is BSD-3-Clause ([LICENSE](LICENSE)). The embedded SOF firmware is Intel's, redistributed unmodified under [firmware/LICENCE.Intel](firmware/LICENCE.Intel).
