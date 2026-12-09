@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/tgldmic-icon-256.png" width="200" alt="TGLDmic logo">
+  <img src="assets/tgldmic-icon-256.png?v=2" width="200" alt="TGLDmic logo">
 </p>
 
 <h1 align="center">TGLDmic</h1>
