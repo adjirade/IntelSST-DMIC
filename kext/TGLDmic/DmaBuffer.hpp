@@ -31,7 +31,19 @@ struct DmaBuffer {
         int mode = modeArg();
         physical = (mode == kForcePhysical);
         IOOptionBits opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | (physical ? kIOMemoryMapperNone : 0);
-        mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, size, 0x00000000FFFFF000ULL);
+        // Robust allocation: retry with exponential backoff. Contiguous memory below 4 GB
+        // is scarce on a running system; the kext retries bootDsp() every 10 s anyway, but
+        // making each attempt more patient avoids giving up on transient fragmentation.
+        for (int allocTry = 0; allocTry < 120; allocTry++) {
+            if (allocTry > 0) {
+                uint32_t delay = 50u << (allocTry > 6 ? 6 : allocTry - 1);
+                if (delay > 2000) delay = 2000;
+                IOSleep(delay);
+            }
+            mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, size, 0x00000000FFFFF000ULL);
+            if (mem && mem->prepare() == kIOReturnSuccess) break;
+            if (mem) { mem->complete(); OSSafeReleaseNULL(mem); mem = nullptr; }
+        }
         if (!mem || mem->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(mapper); release(); return false; }
         virt = static_cast<uint8_t *>(mem->getBytesNoCopy());
         bzero(virt, size);
