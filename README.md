@@ -37,7 +37,7 @@ Unofficial community project. Not affiliated with Intel, Apple, or any laptop ve
 |---|---|
 | Supported (Comet Lake / CFL) | Intel Smart Sound DSP `8086:02C8`: Comet Lake LP (10th-gen Core, e.g. Lenovo ThinkPad X1 Carbon Gen 7 i7-10710U / i5-10210U). Intel Smart Sound DSP `8086:9DC8`: Cannon Lake / Whiskey Lake LP (e.g. ThinkPad X1 Carbon Gen 7 i7-8565U). Intel Smart Sound DSP `8086:06C8`, `8086:A348`: Comet Lake-H, Coffee Lake-H. |
 | Supported (Tiger Lake) | Intel Smart Sound DSP `8086:A0C8`: Tiger Lake LP (11th-gen Core, UP3/UP4). Intel Smart Sound DSP `8086:43C8`: Tiger Lake H. |
-| Tested hardware | Lenovo ThinkPad X1 Carbon Gen 7 (Comet Lake i7-10710U, 4 PDM mics, ALC285). HP EliteBook 840 G8 (Tiger Lake i5-1135G7, 4 PDM mics, ALC285). MSI Katana 15 B13VFK (Raptor Lake-H i7-13620H, 4 PDM mics, ALC256). |
+| Tested hardware | Lenovo ThinkPad X1 Carbon Gen 7 (Comet Lake i7-10710U, 4 PDM mics, ALC285). HP EliteBook 840 G8 (Tiger Lake i5-1135G7, 4 PDM mics, ALC285). MSI Katana 15 B13VFK (Raptor Lake-H i7-13620H, 4 PDM mics, ALC256, 8 GB RTX 4060, 16 GB RAM, 1920x1080 144Hz, macOS 26.7.3). |
 | macOS | Ventura, Sonoma, Sequoia, Tahoe tested / supported. |
 | Audio driver | Works next to AppleALC/AppleHDA or HDAUniversal (speakers and headset stay with them). |
 
