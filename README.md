@@ -1,8 +1,4 @@
 <p align="center">
-  <img src="assets/header-banner.jpg" width="100%" alt="Intel SST DMIC header banner">
-</p>
-
-<p align="center">
   <img src="assets/tgldmic-icon-256.png" width="200" alt="TGLDmic logo">
 </p>
 
@@ -40,7 +36,7 @@ TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to ma
 |---|---|
 | Supported (Comet Lake / CFL) | Intel Smart Sound DSP `8086:02C8`: Comet Lake **LP** (10th-gen Core, e.g. **Lenovo ThinkPad X1 Carbon Gen 7** i7-10710U / i5-10210U)<br>Intel Smart Sound DSP `8086:9DC8`: Cannon Lake / Whiskey Lake **LP** (e.g. ThinkPad X1 Carbon Gen 7 i7-8565U)<br>Intel Smart Sound DSP `8086:06C8`, `8086:A348`: Comet Lake-H, Coffee Lake-H |
 | Supported (Tiger Lake) | Intel Smart Sound DSP `8086:A0C8`: Tiger Lake **LP** (11th-gen Core, UP3/UP4)<br>Intel Smart Sound DSP `8086:43C8`: Tiger Lake **H** |
-| Tested hardware | **Lenovo ThinkPad X1 Carbon Gen 7** (Comet Lake i7-10710U, 4 PDM mics, ALC285)<br>**HP EliteBook 840 G8** (Tiger Lake i5-1135G7, 4 PDM mics, ALC285) |
+| Tested hardware | **Lenovo ThinkPad X1 Carbon Gen 7** (Comet Lake i7-10710U, 4 PDM mics, ALC285)<br>**HP EliteBook 840 G8** (Tiger Lake i5-1135G7, 4 PDM mics, ALC285)<br>**MSI Katana 15 B13VFK** (Raptor Lake-H i7-13620H, 4 PDM mics, ALC256) |
 | macOS | Ventura, Sonoma, Sequoia, Tahoe tested / supported |
 | Audio driver | Works next to **AppleALC/AppleHDA** or **HDAUniversal** (speakers and headset stay with them) |
 
@@ -67,6 +63,18 @@ Full steps, troubleshooting and removal: [docs/INSTALL.md](docs/INSTALL.md).
  Apps ─▶ Core Audio ─▶ TGLDmic.driver (HAL plug-in) ─▶ TGLDmic.kext ─▶ Smart Sound DSP (SOF) ─▶ PDM mics
                          ring buffer + timestamps      boots firmware,      capture pipeline
                                                        sets up DMA          DMIC0 → PCM
+```
+
+### Flow
+```mermaid
+flowchart LR
+    A[Apps] --> B[Core Audio]
+    B --> C[TGLDmic.driver HAL plug-in]
+    C --> D[TGLDmic.kext]
+    D --> E[Smart Sound DSP SOF]
+    E --> F[PDM mics]
+    D -->|DMA| C
+    E -->|IPC firmware boot| D
 ```
 The kext loads the Intel-signed SOF firmware into the DSP, replays the IPC messages Linux uses to
 build the DMIC capture pipeline, and streams the audio into a ring buffer by DMA. The HAL plug-in
