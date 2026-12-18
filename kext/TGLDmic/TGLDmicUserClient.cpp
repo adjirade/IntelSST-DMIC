@@ -1,6 +1,7 @@
 #include "TGLDmicUserClient.hpp"
 #include "TGLDmicShared.h"
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 
 #define super IOUserClient
 OSDefineMetaClassAndStructors(TGLDmicUserClient, IOUserClient)
@@ -17,6 +18,11 @@ const IOExternalMethodDispatch TGLDmicUserClient::sMethods[kTGLDmicMethodCount] 
 
 bool TGLDmicUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
     if (type != kTGLDmicUserClientType) return false;
+    // Opt-in hardening: tgldmicsecure=1 accepts root clients only. Off by default because the Core Audio
+    // plug-in runs as coreaudiod, which is not root.
+    int secure = 0;
+    if (PE_parse_boot_argn("tgldmicsecure", &secure, sizeof(secure)) && secure &&
+        !clientHasPrivilege(securityToken, "root")) return false;
     if (!super::initWithTask(owningTask, securityToken, type, properties)) return false;
     task = owningTask;
     return true;

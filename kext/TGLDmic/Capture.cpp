@@ -6,6 +6,7 @@
 #include "IpcReplay.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <libkern/OSAtomic.h>
 
 #define LOG(fmt, ...) logLine(fmt, ##__VA_ARGS__)
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -19,6 +20,7 @@ constexpr uint16_t FMT_48K_32BIT_2CH = 0x0041;       // BASE 48k, BITS=100 (32),
 constexpr uint32_t FRAME_BYTES = TGLDmic::kFrameBytes; // 2 ch x 4 bytes
 constexpr uint32_t SNAPSHOT_BYTES = 48000 * FRAME_BYTES; // 1 s
 constexpr uint32_t CAPTURE_SECONDS = 8, ENV_STEP_BYTES = 4800 * FRAME_BYTES; // envelope: 100 ms steps
+constexpr uint32_t IPC_TIMEOUT_US = 200000;   // a healthy DSP answers in well under 1 ms
 }
 
 void TGLDmic::capFail(const char *what, uint32_t value) {
@@ -43,7 +45,7 @@ bool TGLDmic::ipcSend(const uint32_t *msg, uint32_t words, uint32_t *reply, uint
     for (uint32_t i = 0; i < words; i++) dw32(DSP::MBOX_DOWN + 4 * i, msg[i]);
     dw32(DSP::HIPCIDR, DSP::IPC_BUSY);
     uint32_t a = 0;
-    for (uint32_t t = 0; t < 500000; t += 10) {
+    for (uint32_t t = 0; t < IPC_TIMEOUT_US; t += 10) {
         a = d32(DSP::HIPCIDA);
         if (a & DSP::IPC_DONE) break;
         ackDspNotification();
@@ -133,6 +135,7 @@ void TGLDmic::releaseCaptureBuffers() {
 
 // DSP still running SOF? (an HDA driver reset or D3 would have powered the core off). Logs the reason.
 bool TGLDmic::dspAlive(bool logReason) {
+    OSIncrementAtomic(&ioUsers);
     const char *why = nullptr;
     uint32_t cs = 0;
     if (!dsp) why = "BAR4 not mapped";
@@ -147,6 +150,7 @@ bool TGLDmic::dspAlive(bool logReason) {
         else if (cs & 1u) why = "core0 in reset";
     }
     if (why && logReason) LOG("svc: DSP not alive: %s (ADSPCS 0x%08x, GCTL 0x%08x)", why, cs, hda ? r32(HDA::GCTL) : 0);
+    OSDecrementAtomic(&ioUsers);
     return !why;
 }
 
@@ -219,8 +223,15 @@ IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
         }
     }
     bool ok = self->pipelineStart();
+    if (ok && self->wdTimer) self->wdTimer->setTimeoutMS(1000);   // watchdog tick while streaming
     if (!ok && --self->startCount == 0) {
-        self->corePowerDown(); self->gating(true); self->keepRunning = false; self->releasePower();
+        // The DSP boot is the fragile part. If it is alive, keep it up for the next attempt.
+        if (self->dspAlive(false)) {
+            self->keepRunning = true;
+            self->LOG("svc: start failed, DSP kept alive for the next attempt");
+        } else {
+            self->corePowerDown(); self->gating(true); self->keepRunning = false; self->releasePower();
+        }
     }
     self->LOG("svc: start (clients %u) -> %s", self->startCount, ok ? "streaming" : self->captureResult);
     self->publish();
@@ -232,13 +243,13 @@ IOReturn TGLDmic::gatedStop(OSObject *o, void *, void *, void *, void *) {
     if (!self) return kIOReturnBadArgument;
     if (self->startCount == 0) return kIOReturnSuccess;
     if (--self->startCount == 0) {
-        // Last client: stop the pipeline, power the DSP down cleanly, let the controller idle again.
+        // Last client: stop the DMA pipeline, but keep the SOF firmware running. Booting the DSP is
+        // the unreliable step (contiguous DMA below 4 GB can fail), so the next recording does not
+        // need it. The DSP is powered down on sleep and when the kext shuts down.
+        if (self->wdTimer) self->wdTimer->cancelTimeout();
         if (self->streaming || self->setupDone) self->pipelineStop();
-        self->corePowerDown();
-        self->gating(true);
-        self->keepRunning = false;
-        self->releasePower();
-        self->LOG("svc: stopped (no clients), DSP powered down, power released");
+        self->keepRunning = true;
+        self->LOG("svc: stopped (no clients), DSP kept alive for the next call");
         self->publish();
     }
     return kIOReturnSuccess;
@@ -248,11 +259,14 @@ IOReturn TGLDmic::gatedStop(OSObject *o, void *, void *, void *, void *) {
 IOReturn TGLDmic::gatedPowerLost(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
-    if (self->streaming || self->setupDone) {
-        self->LOG("svc: power going down while streaming - stopping pipeline");
-        self->pipelineStop();
+    if (self->streaming || self->setupDone || self->keepRunning || self->bootState == 1) {
+        self->LOG("svc: power going down - stopping pipeline and DSP");
+        if (self->wdTimer) self->wdTimer->cancelTimeout();
+        if (self->streaming || self->setupDone) self->pipelineStop();
         self->corePowerDown();
         self->gating(true);
+        if (self->bmeForced) { self->pci->setBusMasterEnable(false); self->bmeForced = false; }
+        self->keepRunning = false;
     }
     return kIOReturnSuccess;
 }
@@ -284,21 +298,26 @@ IOReturn TGLDmic::gatedEnsureBuffers(OSObject *o, void *, void *, void *, void *
 IOReturn TGLDmic::clientStart() { return gate ? gate->runAction(gatedStart) : kIOReturnNotReady; }
 IOReturn TGLDmic::clientStop()  { return gate ? gate->runAction(gatedStop) : kIOReturnNotReady; }
 
+// Called from the HAL IO thread, so it takes no gate and never touches the DSP: it only reads the DMA
+// position. The watchdog runs on wdTimerFired() instead, which the work loop serializes with the gate.
+// ioUsers keeps stop() from unmapping BAR0 while this read is in flight.
 IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *gen) {
     if (!streaming || !hda) return kIOReturnNotReady;
-    // The HAL polls this every IO period (~171 ms), so six calls is about a second: cheap enough to
-    // check the DSP is still running, often enough to recover before a call drops out.
-    if (++wdCalls >= 6) { wdCalls = 0; serviceWatchdog(); }
-    uint32_t d = r32(VS_DPIB_BASE + VS_DPIB_STRIDE * capInIndex);
-    *hostTime = mach_absolute_time();
-    if (d == 0xFFFFFFFF) return kIOReturnNoDevice;
-    *dpibBytes = d % RING_BYTES;
-    *gen = generation;
-    return kIOReturnSuccess;
+    OSIncrementAtomic(&ioUsers);
+    IOReturn r = kIOReturnSuccess;
+    if (!hda || !streaming) r = kIOReturnNotReady;
+    else {
+        uint32_t d = r32(VS_DPIB_BASE + VS_DPIB_STRIDE * capInIndex);
+        *hostTime = mach_absolute_time();
+        if (d == 0xFFFFFFFF) r = kIOReturnNoDevice;
+        else { *dpibBytes = d % RING_BYTES; *gen = generation; }
+    }
+    OSDecrementAtomic(&ioUsers);
+    return r;
 }
 
-// Called from readPosition(): only looks at the DSP, recovery happens only when it is really gone.
-// One call per second (readPosition polls every IO period), so the backoff is counted in ticks.
+// Called from wdTimerFired() once a second while streaming: only looks at the DSP, recovery happens
+// only when it is really gone. The backoff is counted in ticks, so one tick is about one second.
 void TGLDmic::serviceWatchdog() {
     if (!streaming) return;
     if (dspAlive(false)) {

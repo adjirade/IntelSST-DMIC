@@ -5,6 +5,12 @@
 // the DMA write position, derives zero time stamps from it (so Core Audio follows the DSP clock) and
 // converts frames to stereo Float32 (ch0 = left, ch1 = right) with a software input gain.
 //
+// 0.9.2: the device now answers the input data-source properties with 'imic'. CoreSpeech (Siri,
+// dictation) on macOS 15+ only accepts a built-in-transport input whose data source reads 'imic';
+// without it the device works in apps but Siri reports no microphone. It also removes the DC offset
+// the PDM path carries with a one-pole high-pass at 10 Hz before the limiter. Both ideas are taken
+// from DMICadapt (artem3333kot/DMICadapt), which needed them for the same reason.
+//
 // Structure follows Apple's NullAudio AudioServerPlugIn sample: one plug-in object, one device,
 // one input stream, one input volume control.
 
@@ -30,6 +36,7 @@ enum {
     kObjectID_Device = 2,
     kObjectID_Stream_Input = 3,
     kObjectID_Volume_Input_Master = 4,
+    kObjectID_DataSource_Input = 5,     // selector control 'dsrc'; coreaudiod builds 'ssrc' from it
 };
 
 static const AudioObjectPropertyElement kElementMain = 0;   // kAudioObjectPropertyElementMain (macOS 12 SDK name)
@@ -124,6 +131,27 @@ static void trace(const char *fn, AudioObjectID obj, const AudioObjectPropertyAd
         a->mElement, size, result);
 }
 
+static const UInt32 kDataSourceInternalMic = 'imic';   // four-character code CoreSpeech looks for
+
+// These three selectors live in AudioHardware.h (client API), which the plug-in SDK does not pull in.
+// The four-character codes are stable ABI, so they are spelled out here.
+enum : UInt32 {
+    kPropDataSource        = 'ssrc',   // kAudioDevicePropertyDataSource
+    kPropDataSources       = 'ssc#',   // kAudioDevicePropertyDataSources
+    kPropDataSourceName    = 'lscn',   // kAudioDevicePropertyDataSourceNameForIDCFString
+};
+
+// One-pole DC blocker, 10 Hz at 48 kHz: the raw PDM path has a DC offset that would otherwise eat
+// headroom before the soft limiter. State is per output channel.
+static const Float32 kHpR = 0.998692f;
+static Float32 gHpX1[2] = {0.f, 0.f};
+static Float32 gHpY1[2] = {0.f, 0.f};
+static inline Float32 dcBlock(int ch, Float32 x) {
+    Float32 y = x - gHpX1[ch] + kHpR * gHpY1[ch];
+    gHpX1[ch] = x; gHpY1[ch] = y;
+    return y;
+}
+
 static Float32 dbToGain(Float32 db) { return powf(10.0f, db / 20.0f); }
 static Float32 dbToScalar(Float32 db) { return (db - kVolumeMinDB) / (kVolumeMaxDB - kVolumeMinDB); }
 static Float32 scalarToDB(Float32 s) {
@@ -136,6 +164,22 @@ static bool openKernel() {
     if (gConn != IO_OBJECT_NULL && gRing) return true;
     io_service_t svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching(kTGLDmicServiceClass));
     if (!svc) { LOG("TGLDmic: kext service not found"); return false; }
+    // Version guard: report a kext/plug-in mismatch at start instead of failing later with no sound.
+    {
+        // kTGLDmicVersionString is compiled into this plug-in and kept in step with Info.plist by
+        // tools/set-version.sh, so an old plug-in with a new kext (and the reverse) is detected.
+        char want[32] = {0}, have[32] = {0};
+        strncpy(want, kTGLDmicVersionString, sizeof(want) - 1);
+        CFTypeRef kv = IORegistryEntryCreateCFProperty(svc, CFSTR("TGLDmicVersion"), kCFAllocatorDefault, 0);
+        if (kv && CFGetTypeID(kv) == CFStringGetTypeID())
+            CFStringGetCString((CFStringRef)kv, have, sizeof(have), kCFStringEncodingUTF8);
+        if (kv) CFRelease(kv);
+        if (want[0] && have[0] && strcmp(want, have) != 0)
+            LOG("TGLDmic: version mismatch, kext %{public}s, plug-in %{public}s (interface %d)", have, want,
+                kTGLDmicInterfaceVersion);
+        else if (want[0] && have[0])
+            LOG("TGLDmic: kext and plug-in both %{public}s", want);
+    }
     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), kTGLDmicUserClientType, &gConn);
     IOObjectRelease(svc);
     if (kr != KERN_SUCCESS) { LOG("TGLDmic: IOServiceOpen failed 0x%x", kr); gConn = IO_OBJECT_NULL; return false; }
@@ -321,6 +365,8 @@ static Boolean HasPropertyImpl(AudioServerPlugInDriverRef inDriver, AudioObjectI
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
         case kAudioDevicePropertyLatency: case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyPreferredChannelsForStereo: case kAudioDevicePropertyPreferredChannelLayout:
+        case kPropDataSource: case kPropDataSources:
+        case kPropDataSourceName:
             return true;
         }
         return false;
@@ -331,6 +377,15 @@ static Boolean HasPropertyImpl(AudioServerPlugInDriverRef inDriver, AudioObjectI
         case kAudioStreamPropertyTerminalType: case kAudioStreamPropertyStartingChannel: case kAudioStreamPropertyLatency:
         case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat:
         case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats:
+            return true;
+        }
+        return false;
+    case kObjectID_DataSource_Input:
+        switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: case kAudioObjectPropertyClass: case kAudioObjectPropertyOwner:
+        case kAudioObjectPropertyOwnedObjects: case kAudioControlPropertyScope: case kAudioControlPropertyElement:
+        case kAudioSelectorControlPropertyCurrentItem: case kAudioSelectorControlPropertyAvailableItems:
+        case kAudioSelectorControlPropertyItemName:
             return true;
         }
         return false;
@@ -356,6 +411,8 @@ static OSStatus IsPropertySettableImpl(AudioServerPlugInDriverRef inDriver, Audi
     if (obj == kObjectID_Volume_Input_Master &&
         (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue))
         *out = true;
+    if (obj == kObjectID_Device && a->mSelector == kPropDataSource) *out = true;   // only 'imic'
+    if (obj == kObjectID_DataSource_Input && a->mSelector == kAudioSelectorControlPropertyCurrentItem) *out = true;
     if (obj == kObjectID_Stream_Input &&
         (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat))
         *out = true;   // accepted only if it equals the single supported format
@@ -376,14 +433,14 @@ static OSStatus GetPropertyDataSizeImpl(AudioServerPlugInDriverRef inDriver, Aud
     case kAudioDevicePropertyModelUID: case kAudioPlugInPropertyResourceBundle:
         *out = sizeof(CFStringRef); return 0;
     case kAudioObjectPropertyOwnedObjects:
-        *out = (obj == kObjectID_PlugIn ? 1 : (obj == kObjectID_Device && a->mScope != kAudioObjectPropertyScopeOutput) ? 2 : 0)
+        *out = (obj == kObjectID_PlugIn ? 1 : (obj == kObjectID_Device && a->mScope != kAudioObjectPropertyScopeOutput) ? 3 : 0)
                * sizeof(AudioObjectID); return 0;
     case kAudioPlugInPropertyDeviceList: case kAudioDevicePropertyRelatedDevices:
         *out = sizeof(AudioObjectID); return 0;
     case kAudioDevicePropertyStreams:
         *out = (a->mScope == kAudioObjectPropertyScopeOutput ? 0 : 1) * sizeof(AudioObjectID); return 0;
     case kAudioObjectPropertyControlList:
-        *out = sizeof(AudioObjectID); return 0;
+        *out = 2 * sizeof(AudioObjectID); return 0;
     case kAudioDevicePropertyNominalSampleRate:
         *out = sizeof(Float64); return 0;
     case kAudioDevicePropertyAvailableNominalSampleRates:
@@ -392,6 +449,10 @@ static OSStatus GetPropertyDataSizeImpl(AudioServerPlugInDriverRef inDriver, Aud
         *out = 2 * sizeof(UInt32); return 0;
     case kAudioDevicePropertyPreferredChannelLayout:
         *out = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription); return 0;
+    case kPropDataSource: case kPropDataSources:
+        *out = sizeof(UInt32); return 0;
+    case kPropDataSourceName:
+        *out = sizeof(CFStringRef); return 0;
     case kAudioStreamPropertyVirtualFormat: case kAudioStreamPropertyPhysicalFormat:
         *out = sizeof(AudioStreamBasicDescription); return 0;
     case kAudioStreamPropertyAvailableVirtualFormats: case kAudioStreamPropertyAvailablePhysicalFormats:
@@ -401,6 +462,10 @@ static OSStatus GetPropertyDataSizeImpl(AudioServerPlugInDriverRef inDriver, Aud
         *out = sizeof(Float32); return 0;
     case kAudioLevelControlPropertyDecibelRange:
         *out = sizeof(AudioValueRange); return 0;
+    case kAudioSelectorControlPropertyCurrentItem: case kAudioSelectorControlPropertyAvailableItems:
+        *out = sizeof(UInt32); return 0;
+    case kAudioSelectorControlPropertyItemName:
+        *out = sizeof(CFStringRef); return 0;
     default:
         *out = sizeof(UInt32); return 0;    // all remaining properties are UInt32
     }
@@ -449,6 +514,7 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
             if (a->mScope != kAudioObjectPropertyScopeOutput) {
                 if (inDataSize >= (n + 1) * sizeof(AudioObjectID)) ids[n++] = kObjectID_Stream_Input;
                 if (inDataSize >= (n + 1) * sizeof(AudioObjectID)) ids[n++] = kObjectID_Volume_Input_Master;
+                if (inDataSize >= (n + 1) * sizeof(AudioObjectID)) ids[n++] = kObjectID_DataSource_Input;
             }
             *outDataSize = n * sizeof(AudioObjectID); return 0;
         }
@@ -456,10 +522,13 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
             *outDataSize = (a->mScope != kAudioObjectPropertyScopeOutput && inDataSize >= sizeof(AudioObjectID)) ? sizeof(AudioObjectID) : 0;
             if (*outDataSize) ids[0] = kObjectID_Stream_Input;
             return 0;
-        case kAudioObjectPropertyControlList:
-            *outDataSize = inDataSize >= sizeof(AudioObjectID) ? sizeof(AudioObjectID) : 0;
-            if (*outDataSize) ids[0] = kObjectID_Volume_Input_Master;
+        case kAudioObjectPropertyControlList: {
+            UInt32 n = 0;
+            if (inDataSize >= sizeof(AudioObjectID)) ids[n++] = kObjectID_Volume_Input_Master;
+            if (inDataSize >= 2 * sizeof(AudioObjectID)) ids[n++] = kObjectID_DataSource_Input;
+            *outDataSize = n * sizeof(AudioObjectID);
             return 0;
+        }
         case kAudioDevicePropertyTransportType: NEED(sizeof(UInt32)); *u32 = kAudioDeviceTransportTypeBuiltIn; return 0;
         case kAudioDevicePropertyRelatedDevices:
             *outDataSize = inDataSize >= sizeof(AudioObjectID) ? sizeof(AudioObjectID) : 0;
@@ -480,6 +549,23 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
             return 0;
         }
         case kAudioDevicePropertyIsHidden: NEED(sizeof(UInt32)); *u32 = 0; return 0;
+        // One data source: the internal mic. Published so CoreSpeech treats the device as the
+        // built-in microphone (transport 'bltn' + input data source 'imic').
+        case kPropDataSources:
+            *outDataSize = inDataSize >= sizeof(UInt32) ? sizeof(UInt32) : 0;
+            if (*outDataSize) u32[0] = kDataSourceInternalMic;
+            return 0;
+        case kPropDataSource: NEED(sizeof(UInt32)); *u32 = kDataSourceInternalMic; return 0;
+        case kPropDataSourceName: {
+            NEED(sizeof(CFStringRef));
+            if (qSize != sizeof(CFStringRef) || !qData) return kAudioHardwareBadPropertySizeError;
+            UInt32 wanted = 0;
+            CFStringGetCString(*(static_cast<const CFStringRef *>(qData)), (char *)&wanted, sizeof(UInt32) + 1,
+                               kCFStringEncodingMacRoman);
+            if (wanted != kDataSourceInternalMic) return kAudioHardwareUnknownPropertyError;
+            *str = CFSTR("Internal Microphone");
+            return 0;
+        }
         case kAudioDevicePropertyZeroTimeStampPeriod: NEED(sizeof(UInt32)); *u32 = kZeroTimeStampPeriod; return 0;
         case kAudioDevicePropertyPreferredChannelsForStereo: NEED(2 * sizeof(UInt32)); u32[0] = 1; u32[1] = 2; return 0;
         case kAudioDevicePropertyPreferredChannelLayout: {
@@ -518,6 +604,27 @@ static OSStatus GetPropertyDataImpl(AudioServerPlugInDriverRef inDriver, AudioOb
                 r->mFormat = streamFormat();
                 r->mSampleRateRange.mMinimum = r->mSampleRateRange.mMaximum = kSampleRate;
             }
+            return 0;
+        }
+        }
+    } else if (obj == kObjectID_DataSource_Input) {
+        switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: NEED(sizeof(AudioClassID)); *u32 = kAudioObjectClassID; return 0;
+        case kAudioObjectPropertyClass: NEED(sizeof(AudioClassID)); *u32 = kAudioDataSourceControlClassID; return 0;
+        case kAudioObjectPropertyOwner: NEED(sizeof(AudioObjectID)); *ids = kObjectID_Device; return 0;
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioControlPropertyScope: NEED(sizeof(AudioObjectPropertyScope)); *u32 = kAudioObjectPropertyScopeInput; return 0;
+        case kAudioControlPropertyElement: NEED(sizeof(AudioObjectPropertyElement)); *u32 = kElementMain; return 0;
+        case kAudioSelectorControlPropertyCurrentItem: NEED(sizeof(UInt32)); *u32 = kDataSourceInternalMic; return 0;
+        case kAudioSelectorControlPropertyAvailableItems:
+            *outDataSize = inDataSize >= sizeof(UInt32) ? sizeof(UInt32) : 0;
+            if (*outDataSize) u32[0] = kDataSourceInternalMic;
+            return 0;
+        case kAudioSelectorControlPropertyItemName: {
+            NEED(sizeof(CFStringRef));
+            if (qSize != sizeof(UInt32) || !qData) return kAudioHardwareBadPropertySizeError;
+            if (*static_cast<const UInt32 *>(qData) != kDataSourceInternalMic) return kAudioHardwareUnknownPropertyError;
+            *str = CFSTR("Internal Microphone");
             return 0;
         }
         }
@@ -611,6 +718,17 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObject
         }
         return kAudioHardwareNoError;
     }
+    if (obj == kObjectID_DataSource_Input && a->mSelector == kAudioSelectorControlPropertyCurrentItem) {
+        if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        return *static_cast<const UInt32 *>(inData) == kDataSourceInternalMic ? kAudioHardwareNoError
+                                                                             : kAudioHardwareIllegalOperationError;
+    }
+    if (obj == kObjectID_Device && a->mSelector == kPropDataSource) {
+        if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        // There is only one physical source, so only 'imic' is accepted.
+        return *static_cast<const UInt32 *>(inData) == kDataSourceInternalMic ? kAudioHardwareNoError
+                                                                             : kAudioHardwareIllegalOperationError;
+    }
     if (obj == kObjectID_Stream_Input &&
         (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
         if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
@@ -651,8 +769,15 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
             if (kr != KERN_SUCCESS) { LOG("TGLDmic: kernel start failed 0x%x", kr); r = kAudioHardwareNotRunningError; }
             else {
                 gLastHost = 0; gGeneration = 0;
+                gHpX1[0] = gHpX1[1] = gHpY1[0] = gHpY1[1] = 0.f;   // fresh filter state per session
                 applyKernelGain();
-                if (!updatePosition()) { LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError; }
+                if (!updatePosition()) {
+                    LOG("TGLDmic: no DMA position");
+                    // Undo the kernel start: without this the DSP stays powered and streaming and the
+                    // next StartIO would add a second client on top of it.
+                    IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
+                    r = kAudioHardwareNotRunningError;
+                }
             }
         }
     }
@@ -742,8 +867,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
             l = (Float32)f[0] * g;
             r = (Float32)f[1] * g;
         }
-        out[2 * i]     = softClip(l);
-        out[2 * i + 1] = softClip(r);
+        out[2 * i]     = softClip(dcBlock(0, l));
+        out[2 * i + 1] = softClip(dcBlock(1, r));
     }
     return kAudioHardwareNoError;
 }

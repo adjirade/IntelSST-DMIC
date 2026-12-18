@@ -23,5 +23,5 @@ enum {
 };
 
 #define kTGLDmicInterfaceVersion 1
-#define kTGLDmicVersionString    "0.9.0"   // kept in sync with Info.plist by tools/set-version.sh
+#define kTGLDmicVersionString    "0.9.4"   // kept in sync with Info.plist by tools/set-version.sh
 // Ring format: S32_LE, 2 interleaved channels (kChannels/kFrameBytes from TGLDmic::GetInfo), 48 kHz.

@@ -50,6 +50,7 @@ private:
     volatile uint8_t *dsp {nullptr};
     IOWorkLoop *workLoop {nullptr};
     IOTimerEventSource *timer {nullptr};
+    IOTimerEventSource *wdTimer {nullptr};   // 1 s watchdog tick while streaming (work loop, not the IO thread)
 
     PlatformFamily platformFamily {kPlatformUnknown};
     uint32_t pciId {0};
@@ -130,6 +131,7 @@ private:
     void ackDspNotification();
     bool replay(const IpcMsg *list, uint32_t count, const char *phase);
     bool prepareCaptureStream(uint32_t idx, uint32_t tag);
+    bool ensureLoaderBuffers(size_t bytes);
     bool ensureCaptureBuffers();
     void releaseCaptureBuffers();
     bool pipelineStart();
@@ -150,7 +152,6 @@ private:
     uint32_t dmicGainRaw {0xe428};    // the -1 dB default seen in the Linux trace
     // Watchdog: a long call must not end up with a silent mic because the firmware or the DMA died.
     // readPosition() checks the DSP about once a second while streaming and rebuilds the pipeline.
-    uint32_t wdCalls {0};
     uint32_t restarts {0};
     uint32_t lastRestartState {0};    // 0 never, 1 ok, 2 failed, 3 gave up
     // Backoff: a firmware that keeps crashing must not be re-booted in a tight loop. Every failed
@@ -161,6 +162,13 @@ private:
     uint32_t wdBackoffChecks {0};     // watchdog ticks still to skip before the next attempt
     uint32_t wdSkipped {0};           // ticks skipped because of the backoff (published in stats)
     void recoverStream(const char *why);
+    static void wdTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    // Threads inside readPosition()/dspAlive(). stop() waits for 0 before it unmaps BAR0/BAR4, so a
+    // client call cannot read memory that is already gone.
+    volatile SInt32 ioUsers {0};
+    // Log property is copied only when a new line was added (publish() runs every 2-10 s).
+    uint32_t logSeq {0}, logPublished {0};
+    bool bmeForced {false};           // we turned bus mastering on for the boot: restore it at stop
     static IOReturn gatedSetGain(OSObject *o, void *, void *, void *, void *);
     IOCommandGate *gate {nullptr};
     static IOReturn gatedStart(OSObject *o, void *, void *, void *, void *);

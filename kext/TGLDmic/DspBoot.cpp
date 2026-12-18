@@ -250,6 +250,20 @@ void TGLDmic::corePowerDown() {
     setNoSnoop(false);                  // DSP off: give the HDA driver its DEVC back
 }
 
+// The firmware loader needs ~0.5 MB physically contiguous below 4 GB. Allocating it on every
+// DSP boot fails after hours of uptime, when low memory is fragmented, so the buffers are
+// reserved once and kept until the kext shuts down.
+bool TGLDmic::ensureLoaderBuffers(size_t bytes) {
+    if (clBuf.mem && bdlBuf.mem && clBuf.size >= bytes) return true;
+    clBuf.release(); bdlBuf.release();
+    if (clBuf.alloc(pci, bytes) && bdlBuf.alloc(pci, 4096)) {
+        LOG("boot: loader DMA reserved %zu B, kept between boots", clBuf.size);
+        return true;
+    }
+    clBuf.release(); bdlBuf.release();
+    return false;
+}
+
 bool TGLDmic::bootDsp() {
     bootState = 0;
     LOG("boot: === phase 2 DSP boot attempt (%s) ===", platformName());
@@ -304,7 +318,9 @@ bool TGLDmic::bootDsp() {
         fail("spare output stream in use by the HDA driver", idx); return false;
     }
 
-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    if (!ensureLoaderBuffers(fwBytes)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    // Reserve the capture ring early too: after hours of uptime low contiguous memory can be gone.
+    if (serviceMode && !ensureCaptureBuffers()) LOG("boot: capture DMA buffers not reserved yet");
     memcpy(clBuf.virt, fwData + skip, fwBytes);
     {
         IOMapper *m = IOMapper::copyMapperForDevice(pci);
@@ -317,9 +333,8 @@ bool TGLDmic::bootDsp() {
 
     // DMA needs PCI bus mastering; AppleHDA may only enable it while it plays.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
-    bool forcedBme = false;
     if (!(cmd & kIOPCICommandBusMaster)) {
-        pci->setBusMasterEnable(true); forcedBme = true;
+        pci->setBusMasterEnable(true); bmeForced = true;
         LOG("boot: bus master was OFF (CMD 0x%04x) - enabled for the boot", cmd);
     }
     uint8_t d0i3 = r8(VS_D0I3C);
@@ -395,7 +410,6 @@ bool TGLDmic::bootDsp() {
     } while (false);
 
     releaseLoaderStream(idx);
-    clBuf.release(); bdlBuf.release();
     if (ok) {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;
@@ -407,7 +421,7 @@ bool TGLDmic::bootDsp() {
     }
     bool stayUp = ok && keepRunning;               // service mode: DSP keeps running, gating stays off
     if (!stayUp) gating(true);
-    if (forcedBme && !stayUp) pci->setBusMasterEnable(false);
+    if (bmeForced && !stayUp) { pci->setBusMasterEnable(false); bmeForced = false; }
     if ((d0i3 & D0I3C_I3) && !stayUp) w8(VS_D0I3C, d0i3);
     LOG("boot: PPCTL 0x%08x after boot, AppleHDA streams untouched", r32(ppOffset + HDA::PP_PPCTL));
     return ok;

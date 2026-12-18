@@ -101,6 +101,48 @@ Laptops like the ThinkPad X1 Carbon Gen 7 feature a 4-channel 360-degree far-fie
 MacKernelSDK + Xcode on a GitHub Actions `macos` runner (no local Mac build
 needed). No Lilu dependency planned.
 
+## v0.9.2 — data source control and DC blocker (2026-12-11)
+Two ideas are taken from [DMICadapt](https://github.com/artem3333kot/DMICadapt):
+* **`dsrc` selector control** (object 5, scope input): publishes one item, `'imic'`, named
+  "Internal Microphone". coreaudiod builds the device properties `ssc#` / `ssrc` from it, so the
+  device reports an input data source like a real built-in mic. DMICadapt needs this because
+  CoreSpeech (Siri, dictation) rejects a `bltn` input whose data source is not `imic`.
+  Note: answering `ssc#` / `ssrc` directly on the device is **not** enough on Tahoe - coreaudiod
+  only picked them up after the control object existed.
+* **DC blocker** before the limiter: one-pole high-pass, 10 Hz at 48 kHz, per channel, state
+  cleared in `StartIO`. Raw PDM data carries an offset that eats headroom.
+Measured after install: `ssc#` -> `imic`, `system_profiler` shows "Input Source: Internal
+Microphone", 2 s capture peak -17.6 dBFS, DC offset -0.000006.
+
+Not adopted: the DPIB edge-lock timestamping. The least-squares fit over the last 128 position
+samples already removes the ~1 ms staircase of the DMA position, and it is already in use here.
+
+## v0.9.3 — safety fuse and version guard (2026-12-11)
+Also from DMICadapt: a way to disable the driver without editing `config.plist`.
+* **`-tgldmicoff`** boot-arg: `probe()` returns before matching, so the kext does not attach and no
+  microphone is published. `tgldmicoff=0` keeps the driver. Not yet tested in a boot - it needs a reboot.
+* **Version guard** in the plug-in: at connect it reads `TGLDmicVersion` from the kext service and
+  `CFBundleVersion` from its own bundle. A mismatch is logged once:
+  `TGLDmic: version mismatch, kext 0.9.1, plug-in 0.9.3 (interface 1)`. Verified on 2026-12-11 while
+  the 0.9.1 kext was still loaded and the 0.9.3 plug-in was installed. The matching case is verified
+  too: after the reboot with both at 0.9.3 the log says `TGLDmic: kext and plug-in both 0.9.3`.
+  The plug-in compares against `kTGLDmicVersionString`, which is compiled into it; reading its own
+  `Info.plist` with `dladdr` did not work inside coreaudiod.
+
+## v0.9.4 — DSP stays alive between calls (2026-12-12)
+The last client used to power the DSP down. The next call had to boot the firmware again, and that
+boot can fail when a contiguous DMA buffer below 4 GB is not available (`kernel start failed
+0xe00002c0`). macOS then failed to start its voice-processing aggregate and call output stopped.
+Now `gatedStop` stops the DMA pipeline but leaves the SOF firmware running. The next call skips the
+boot and only rebuilds the pipeline. The DSP is still powered down on system sleep and when the kext
+unloads. Trade-off: the DSP stays powered while the machine is awake, even with no recording.
+Verified 2026-12-12: after a sleep with the DSP kept alive, the DSP was down on wake, the first
+capture booted it again, and Internal Speakers output was normal.
+
+Not needed from DMICadapt: the wake/resume latch. That exists because IOAudioFamily does not call
+`performAudioEngineStart` on resume. A HAL plug-in has no such callback - coreaudiod stops and starts
+IO itself, and `StartIO` already resets the ring position and the filter state.
+
 ## Target pipeline (from sof-hda-generic-4ch.tplg, SOF v2.2, IPC3)
 PCM 6 "DMIC" (48 kHz), pipeline 10 — the only one TGLDmic needs:
 ```

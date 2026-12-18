@@ -21,12 +21,17 @@ TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to ma
 
 ## Features
 - Standard Core Audio input device: shows up in System Settings and any recording app (tested: Voice Memos, QuickTime)
+- Publishes an input data source `imic` ("Internal Microphone") as a `dsrc` control, the form CoreSpeech
+  (Siri, dictation) expects from a built-in mic; added in 0.9.2, idea from [DMICadapt](https://github.com/artem3333kot/DMICadapt)
+- 10 Hz DC blocker before the limiter, so the PDM offset does not eat headroom (0.9.2)
+- `-tgldmicoff` boot-arg disables the driver without editing `config.plist` (0.9.3)
+- The plug-in logs a warning when its version does not match the loaded kext (0.9.3)
 - Stereo 48 kHz, input gain 0–18 dB via the macOS input volume slider, applied in the DSP (Dmic0 volume)
   with a soft-knee limiter on top so a loud voice compresses instead of clipping
 - Watchdog: if the firmware or the DMA dies mid-session the pipeline is rebuilt instead of staying silent
   until the next reboot. A failed restart backs off (2, 4, 8 s … capped at a minute) and gives up after
   three failures, so a dead DSP cannot turn into a firmware reboot loop; the probe prints the counters
-- DSP is powered only while something records (~120 ms start-up)
+- DSP boots once, then stays running between recordings (0.9.4): the fragile DMA boot no longer happens on every call
 - Repeated recording sessions; coexists with AppleHDA/AppleALC
 - Installer package for the Core Audio plug-in that checks the kext version first
 - Dual architecture support: Intel cAVS 2.5 (Tiger Lake) & cAVS 1.8 (Comet Lake / Cannon Lake / Coffee Lake)

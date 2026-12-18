@@ -75,7 +75,8 @@ void TGLDmic::joinPowerParent() {
 IOReturn TGLDmic::setPowerState(unsigned long state, IOService *) {
     unsigned long old = pmState;
     pmState = state;
-    if (state == 0 && old == 1 && gate && (streaming || setupDone)) gate->runAction(gatedPowerLost);
+    if (state == 0 && old == 1 && gate && (streaming || setupDone || keepRunning || bootState == 1))
+        gate->runAction(gatedPowerLost);
     return kIOPMAckImplied;
 }
 
@@ -99,6 +100,14 @@ IOService *TGLDmic::probe(IOService *provider, SInt32 *score) {
 
     if (vendor != 0x8086) {
         IOLog("TGLDmic: probe: unexpected PCI vendor %04x (id %08x), not attaching\n", vendor, pciId);
+        return nullptr;
+    }
+
+    // Kill switch without touching config.plist: boot-arg -tgldmicoff stops the kext from attaching.
+    // Present without a value means off; tgldmicoff=0 keeps the driver loaded.
+    int offFlag = 1;
+    if (PE_parse_boot_argn("tgldmicoff", &offFlag, sizeof(offFlag)) && offFlag) {
+        IOLog("TGLDmic: -tgldmicoff set, not attaching (no microphone this boot)\n");
         return nullptr;
     }
 
@@ -167,7 +176,7 @@ void TGLDmic::logLine(const char *fmt, ...) {
     if (!logRing) logRing = OSArray::withCapacity(kLogLines);
     if (!logRing) return;
     if (logRing->getCount() >= kLogLines) logRing->removeObject(0);
-    if (auto s = OSString::withCString(buf)) { logRing->setObject(s); s->release(); }
+    if (auto s = OSString::withCString(buf)) { logRing->setObject(s); s->release(); logSeq++; }
 }
 
 bool TGLDmic::memoryDecoded() {
@@ -256,6 +265,9 @@ bool TGLDmic::start(IOService *provider) {
         timer = IOTimerEventSource::timerEventSource(this, timerFired);
         if (timer && workLoop->addEventSource(timer) == kIOReturnSuccess)
             timer->setTimeoutMS(kPollMs);
+        // Watchdog tick: armed while streaming, runs on the work loop so it cannot race the gate.
+        wdTimer = IOTimerEventSource::timerEventSource(this, wdTimerFired);
+        if (wdTimer && workLoop->addEventSource(wdTimer) != kIOReturnSuccess) OSSafeReleaseNULL(wdTimer);
     }
     publish();
     registerService();
@@ -288,7 +300,7 @@ void TGLDmic::snapshot(bool verbose) {
     // HDA driver's link streams. Also skip our capture descriptor while we own it.
     uint32_t ours = ppOffset ? (r32(ppOffset + HDA::PP_PPCTL) & 0x3FFFFFFF) : 0;
     if (ours == 0x3FFFFFFF) ours = 0;                    // all-ones read: ignore
-    if (streaming || setupDone) ours |= 1u << 6;
+    if ((streaming || setupDone) && capInIndex < 30) ours |= 1u << capInIndex;
     for (uint32_t i = 0; i < total; i++) {
         if (ours & (1u << i)) continue;
         uint32_t base = HDA::SD_BASE + i * HDA::SD_STRIDE;
@@ -321,6 +333,7 @@ void TGLDmic::publish() {
         setProperty("Streaming", streaming);
         setProperty("StreamGeneration", generation, 64);
         setProperty("PowerHold", pmState == 1);
+        setProperty("DmaReserved", (clBuf.mem && bdlBuf.mem && ringBuf.mem && ptBuf.mem && capBdl.mem));
     }
     setProperty("StreamsIn", numIn, 32);
     setProperty("StreamsOut", numOut, 32);
@@ -345,7 +358,10 @@ void TGLDmic::publish() {
     }
     setProperty("PlatformFamily", platformName());
     setProperty("PciVendorDeviceId", pciId, 32);
-    if (logRing) { if (auto copy = OSArray::withArray(logRing)) { setProperty("Log", copy); copy->release(); } }
+    // Copy the log only when a line was added: publish() runs every 2-10 s and the copy allocates.
+    if (logRing && logSeq != logPublished) {
+        if (auto copy = OSArray::withArray(logRing)) { setProperty("Log", copy); copy->release(); logPublished = logSeq; }
+    }
     if (ready && ppOffset && hda) setProperty("PPCTL", r32(ppOffset + HDA::PP_PPCTL), 32);
     if (ready && dsp) setProperty("ADSPCS", d32(DSP::ADSPCS), 32);
     if (!ready) return;
@@ -369,6 +385,16 @@ void TGLDmic::watchdog() {
         LOG("wd: t=%us D%u GCTL 0x%08x ADSPCS 0x%08x streaming %d clients %u", 180 + wdTicks * 10, pm, gctl, cs,
             streaming, startCount);
     wdPm = pm; wdGctl = gctl; wdAdspcs = cs;
+}
+
+// Watchdog tick while streaming. It runs on the work loop, so it is serialized with the command gate:
+// readPosition() used to call the watchdog on the HAL IO thread, where a restart could race a
+// start/stop and block audio for seconds.
+void TGLDmic::wdTimerFired(OSObject *owner, IOTimerEventSource *sender) {
+    auto self = OSDynamicCast(TGLDmic, owner);
+    if (!self || !self->streaming) return;
+    self->serviceWatchdog();
+    if (self->streaming && self->wdTimer) sender->setTimeoutMS(1000);
 }
 
 void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -395,10 +421,14 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (self->wdTimer) self->wdTimer->cancelTimeout();
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
+    if (self->bmeForced) { self->pci->setBusMasterEnable(false); self->bmeForced = false; }
+    self->keepRunning = false;
     self->gating(true);
+    self->clBuf.release(); self->bdlBuf.release();
     self->releaseCaptureBuffers();
     return kIOReturnSuccess;
 }
@@ -413,6 +443,14 @@ void TGLDmic::stop(IOService *provider) {
         if (workLoop) workLoop->removeEventSource(timer);
         OSSafeReleaseNULL(timer);
     }
+    if (wdTimer) {
+        wdTimer->cancelTimeout();
+        if (workLoop) workLoop->removeEventSource(wdTimer);
+        OSSafeReleaseNULL(wdTimer);
+    }
+    // A client thread may still be inside readPosition()/dspAlive(): wait (200 ms at most) before the
+    // BAR mappings go away, so it cannot read memory that is already unmapped.
+    for (int i = 0; i < 200 && ioUsers; i++) IOSleep(1);
     OSSafeReleaseNULL(workLoop);
     OSSafeReleaseNULL(bar4);
     OSSafeReleaseNULL(bar0);

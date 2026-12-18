@@ -38,8 +38,11 @@ print(('kext-listed' if listed else 'kext-missing'),
       'last' if a and a[-1] == '-tgldmic' else ('not-last' if '-tgldmic' in a else '-'))
 PY
 )
+    # The kext only checks that -tgldmic is present (PE_parse_boot_argn), so its position does not
+    # matter; report it instead of failing.
     case "$out" in
         "kext-listed tgldmic last") pass "Kernel>Add and -tgldmic (last argument)" ;;
+        "kext-listed tgldmic not-last") pass "Kernel>Add and -tgldmic (not the last argument, which is fine)" ;;
         *) fail "config.plist: $out" ;;
     esac
     local_sha=$(shasum -a 256 kext/build/TGLDmic.kext/Contents/MacOS/TGLDmic 2>/dev/null | awk '{print $1}')

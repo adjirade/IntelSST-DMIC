@@ -31,8 +31,20 @@ struct DmaBuffer {
         int mode = modeArg();
         physical = (mode == kForcePhysical);
         IOOptionBits opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | (physical ? kIOMemoryMapperNone : 0);
-        mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, size, 0x00000000FFFFF000ULL);
-        if (!mem || mem->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(mapper); release(); return false; }
+        // Contiguous memory below 4 GB can be scarce, so retry with a short backoff. The caller
+        // holds the command gate, so the whole attempt is bounded to about 3 s: a longer wait would
+        // block every client call (start, stop, volume) for minutes.
+        uint32_t waited = 0;
+        for (int allocTry = 0; allocTry < 24; allocTry++) {
+            mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, opts, size, 0x00000000FFFFF000ULL);
+            if (mem && mem->prepare() == kIOReturnSuccess) break;
+            if (mem) { mem->complete(); OSSafeReleaseNULL(mem); }
+            if (waited >= 3000) break;
+            uint32_t delay = 10u << (allocTry > 4 ? 4 : allocTry);   // 10, 20, 40, 80, 160, 160 ...
+            if (delay > 200) delay = 200;
+            IOSleep(delay); waited += delay;
+        }
+        if (!mem) { OSSafeReleaseNULL(mapper); release(); return false; }   // mem is prepared here
         virt = static_cast<uint8_t *>(mem->getBytesNoCopy());
         bzero(virt, size);
         if (physical) {
@@ -56,11 +68,16 @@ struct DmaBuffer {
 
     // Push CPU-written data to RAM: the controller may DMA without snooping the CPU caches.
     void sync() {
-        if (mem) mem->performOperation(kIOMemoryIncoherentIOFlush, 0, size);
         if (cmd) cmd->synchronize(kIODirectionOut);
+        else if (mem) mem->performOperation(kIOMemoryIncoherentIOFlush, 0, size);
     }
-    // Drop stale cache lines before the CPU reads data the controller wrote.
-    void invalidate() { if (mem) mem->performOperation(kIOMemoryIncoherentIOFlush, 0, size); }
+    // Drop stale cache lines before the CPU reads data the controller wrote. The mapped command has
+    // a direction-aware synchronize; the descriptor only offers a store+flush, which is what is left
+    // for the physical mode (x86 DMA is coherent, so neither is needed there).
+    void invalidate() {
+        if (cmd) cmd->synchronize(kIODirectionIn);
+        else if (mem) mem->performOperation(kIOMemoryIncoherentIOFlush, 0, size);
+    }
 
     void release() {
         if (cmd) { cmd->clearMemoryDescriptor(true); OSSafeReleaseNULL(cmd); }
