@@ -4,13 +4,13 @@
 
 <h1 align="center">TGLDmic</h1>
 
-<p align="center"><a href="https://hits.sh/github.com/labrouss/TGLDmic/"><img src="https://hits.sh/github.com/labrouss/TGLDmic.svg?view=today-total&style=flat-square&label=visits" alt="visits"></a></p>
+<p align="center"><a href="https://hits.sh/github.com/adjirade/IntelSST-DMIC/"><img src="https://hits.sh/github.com/adjirade/IntelSST-DMIC.svg?view=today-total&style=flat-square&label=visits" alt="visits"></a></p>
 
-<p align="center"><b>Tiger Lake & Comet Lake microphone driver for macOS</b><br>
-Internal digital microphones (DMIC) of Intel Tiger Lake and Comet Lake / Cannon Lake laptops (including ThinkPad X1 Carbon Gen 7) via the Intel Smart Sound DSP (SOF)</p>
+<p align="center"><b>Tiger Lake, Comet Lake &amp; Raptor Lake microphone driver for macOS</b><br>
+Internal digital microphones (DMIC) of Intel laptops via the Intel Smart Sound DSP (SOF)</p>
 
 > [!NOTE]
-> **This fork is adapted for Comet Lake (CML) ThinkPad X1 Carbon Gen 7 (X1C7) from [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic).** It introduces cAVS 1.8 platform support, dynamic core power gating, dual embedded Intel production SOF v2.2 firmware (`sof-cml.ri` & `sof-tgl.ri`), dynamic input stream allocation, and 4-channel microphone routing modes.
+> **This fork is adapted from [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic) and developed/tested on the MSI Katana 15 B13VFK (Raptor Lake-P, i7-13620H).** It introduces cAVS 1.8 and Raptor Lake-P support, dynamic core power gating, embedded Intel production SOF v2.2 firmware (`sof-cml.ri` & `sof-tgl.ri`), persistent DSP sessions, dynamic input stream allocation, and 4-channel microphone routing modes.
 
 > Unofficial community project. Not affiliated with or endorsed by Intel, Apple or any laptop vendor.
 
@@ -41,9 +41,22 @@ TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to ma
 |---|---|
 | Supported (Comet Lake / CFL) | Intel Smart Sound DSP `8086:02C8`: Comet Lake **LP** (10th-gen Core, e.g. **Lenovo ThinkPad X1 Carbon Gen 7** i7-10710U / i5-10210U)<br>Intel Smart Sound DSP `8086:9DC8`: Cannon Lake / Whiskey Lake **LP** (e.g. ThinkPad X1 Carbon Gen 7 i7-8565U)<br>Intel Smart Sound DSP `8086:06C8`, `8086:A348`: Comet Lake-H, Coffee Lake-H |
 | Supported (Tiger Lake) | Intel Smart Sound DSP `8086:A0C8`: Tiger Lake **LP** (11th-gen Core, UP3/UP4)<br>Intel Smart Sound DSP `8086:43C8`: Tiger Lake **H** |
-| Tested hardware | **Lenovo ThinkPad X1 Carbon Gen 7** (Comet Lake i7-10710U, 4 PDM mics, ALC285)<br>**HP EliteBook 840 G8** (Tiger Lake i5-1135G7, 4 PDM mics, ALC285) |
-| macOS | Ventura, Sonoma, Sequoia, Tahoe tested / supported |
+| Supported (Raptor Lake) | Intel Smart Sound DSP `8086:51CA`: Raptor Lake-P (13th-gen Core, e.g. i7-13620H) |
+| Tested hardware | **MSI Katana 15 B13VFK (MS-1585)** — Intel Core i7-13620H, internal DMIC via TGLDmic, stereo 48 kHz input, paired with HDAUniversal for speakers |
+| OS tested | macOS 26.7.3 (25G342), Tahoe; Ventura, Sonoma and Sequoia supported |
 | Audio driver | Works next to **AppleALC/AppleHDA** or **HDAUniversal** (speakers and headset stay with them) |
+
+## Tested device
+
+| | |
+|---|---|
+| Laptop | MSI Katana 15 B13VFK (MS-1585) |
+| CPU | Intel Core i7-13620H — 6 P-cores + 4 E-cores, 10 cores / 16 threads |
+| Memory | 16 GB DDR5-5200 |
+| GPU | NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB |
+| Storage | 1 TB Samsung MZVL41T0HBLB NVMe SSD |
+| Display | 1920 × 1080, 144 Hz |
+| OS | macOS 26.7.3 (25G342), SMBIOS MacBookPro16,2 |
 
 > **Device-id spoof:** OpenCore configs usually spoof the audio controller as `34C8` or `9DC8` for AppleALC.
 > TGLDmic matches those spoof IDs too, detects the underlying hardware platform family, and boots the matching Intel-signed SOF firmware (`sof-cml.ri` for Comet Lake or `sof-tgl.ri` for Tiger Lake).
