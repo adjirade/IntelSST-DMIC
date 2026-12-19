@@ -1,8 +1,8 @@
 #!/bin/bash
 # Install the built TGLDmic.kext into the OpenCore ESP and the HAL plug-in into /Library.
 #   sudo tools/install.sh ["/Volumes/NO NAME"]
-# The config.plist is backed up next to this script before anything is touched; boot-args are never
-# modified (the script only reports whether -tgldmic is present).
+# The config.plist is backed up to $HOME/esp-backup-tgldmic-<date>/ before anything is touched;
+# boot-args are never modified (the script only reports whether -tgldmic is present).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,13 +16,16 @@ HAL=hal/build/TGLDmic.driver
 [ -d "$HAL" ] || die "build the plug-in first: make -C hal"
 
 find_esp() {
-    for c in "/Volumes/NO NAME" /Volumes/EFI /Volumes/OPENCORE; do
+    for c in "/Volumes/NO NAME" /Volumes/EFI /Volumes/OPENCORE /Volumes/*; do
         if [ -f "$c/EFI/OC/config.plist" ]; then echo "$c"; return 0; fi
     done
     return 1
 }
 
 esp="${1:-}"
+if [ -n "$esp" ] && [ ! -f "$esp/EFI/OC/config.plist" ]; then
+    die "$esp has no EFI/OC/config.plist"
+fi
 [ -n "$esp" ] || esp=$(find_esp || true)
 if [ -z "$esp" ]; then
     # Mount the EFI partition of the first disk that has one (the OpenCore ESP lives there).
@@ -34,13 +37,17 @@ fi
 [ -f "$esp/EFI/OC/config.plist" ] || die "$esp has no EFI/OC/config.plist"
 
 stamp=$(date +%Y%m%d-%H%M%S)
-backup="$PWD/esp-backup-$stamp"
-mkdir -p "$backup"
+BACKUP_ROOT=${TGLDMIC_BACKUP_DIR:-$HOME}
+mkdir -p "$BACKUP_ROOT"
+backup="$BACKUP_ROOT/esp-backup-tgldmic-$stamp"
+mkdir -p "$backup"; chmod 700 "$backup"
 cp "$esp/EFI/OC/config.plist" "$backup/config.plist"
+KEXT_SUM=$(shasum -a 256 "$KEXT/Contents/MacOS/TGLDmic" | awk '{print $1}')
+HAL_SUM=$(shasum -a 256 "$HAL/Contents/MacOS/TGLDmic" | awk '{print $1}')
 {
     echo "installed $(date)"
-    echo "kext  $(shasum -a 256 "$KEXT/Contents/MacOS/TGLDmic" | awk '{print $1}')"
-    echo "hal   $(shasum -a 256 "$HAL/Contents/MacOS/TGLDmic" | awk '{print $1}')"
+    echo "kext  $KEXT_SUM"
+    echo "hal   $HAL_SUM"
 } > "$backup/installed.txt"
 echo "backup: $backup"
 
@@ -59,7 +66,9 @@ PY
 rm -rf "$esp/EFI/OC/Kexts/TGLDmic.kext"
 ditto "$KEXT" "$esp/EFI/OC/Kexts/TGLDmic.kext"
 sync
-echo "kext -> $esp/EFI/OC/Kexts/TGLDmic.kext ($(shasum -a 256 "$esp/EFI/OC/Kexts/TGLDmic.kext/Contents/MacOS/TGLDmic" | awk '{print $1}'))"
+GOT_SUM=$(shasum -a 256 "$esp/EFI/OC/Kexts/TGLDmic.kext/Contents/MacOS/TGLDmic" | awk '{print $1}')
+[ "$GOT_SUM" = "$KEXT_SUM" ] || die "checksum mismatch after copying the kext"
+echo "kext -> $esp/EFI/OC/Kexts/TGLDmic.kext ($GOT_SUM)"
 
 plugdir=/Library/Audio/Plug-Ins/HAL
 mkdir -p "$plugdir"
@@ -69,8 +78,12 @@ if [ -d "$plugdir/TGLDmic.driver" ]; then
     echo "previous plug-in moved to /tmp/TGLDmic.driver.bak-$stamp"
 fi
 ditto "$HAL" "$plugdir/TGLDmic.driver"
+HAL_DST_SUM=$(shasum -a 256 "$plugdir/TGLDmic.driver/Contents/MacOS/TGLDmic" | awk '{print $1}')
+[ "$HAL_DST_SUM" = "$HAL_SUM" ] || die "checksum mismatch after copying the plug-in"
+chown -R root:wheel "$plugdir/TGLDmic.driver"
+xattr -dr com.apple.quarantine "$plugdir/TGLDmic.driver" 2>/dev/null || true
 killall coreaudiod 2>/dev/null || true
-echo "plug-in -> $plugdir/TGLDmic.driver (coreaudiod restarted)"
+echo "plug-in -> $plugdir/TGLDmic.driver (sha256 $HAL_DST_SUM, coreaudiod restarted)"
 
 echo
 echo "Reboot for the kext, then run tools/verify.sh"
